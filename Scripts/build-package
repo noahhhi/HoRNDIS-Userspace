@@ -29,10 +29,15 @@ package_root="${staging_directory}/root"
 
 /bin/mkdir -p "${package_root}/usr/local/bin" "${package_root}/usr/local/share/man/man1" \
     "${package_root}/Applications"
-/usr/bin/install -m 0755 "${network_tool}" "${package_root}/usr/local/bin/horndis"
+# install(1) can preserve provenance attributes that pkgbuild turns into
+# AppleDouble entries after filtering. Copy only file data into the payload.
+/bin/cp -X "${network_tool}" "${package_root}/usr/local/bin/horndis"
+/bin/chmod 0755 "${package_root}/usr/local/bin/horndis"
 /bin/cp -R -X "${status_app}" "${package_root}/Applications/HoRNDIS Status.app"
-/usr/bin/install -m 0644 "${repository_root}/Documentation/horndis.1" \
+/bin/cp -X "${repository_root}/Documentation/horndis.1" \
     "${package_root}/usr/local/share/man/man1/horndis.1"
+/bin/chmod 0644 "${package_root}/usr/local/share/man/man1/horndis.1"
+/bin/cp -R -X "${repository_root}/Packaging/Scripts" "${staging_directory}/Scripts"
 
 output_directory=${output_path:a:h}
 /bin/mkdir -p "${output_directory}"
@@ -42,7 +47,7 @@ output_directory=${output_path:a:h}
     --filter '/\.DS_Store$' \
     --filter '/\.svn($|/)' \
     --filter '/CVS($|/)' \
-    --scripts "${repository_root}/Packaging/Scripts" \
+    --scripts "${staging_directory}/Scripts" \
     --component-plist "${repository_root}/Packaging/components.plist" \
     --identifier io.github.noahhhi.horndis.pkg \
     --version "${version}" \

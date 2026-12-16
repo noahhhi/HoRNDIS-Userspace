@@ -1,0 +1,119 @@
+#!/bin/zsh -f
+# SPDX-License-Identifier: GPL-3.0-or-later
+set -euo pipefail
+
+fail() {
+    print -u2 -- "$*"
+    exit 1
+}
+
+if (( $# != 1 )); then
+    print -u2 "usage: Scripts/build-release --check | <major.minor.patch>"
+    exit 64
+fi
+
+cd "${0:a:h:h}"
+version=$(plutil -extract CFBundleShortVersionString raw StatusApp/Info.plist)
+[[ "$version" =~ '^[0-9]+\.[0-9]+\.[0-9]+$' ]] || fail "Invalid app version: $version"
+tag="v$version"
+output="$PWD/dist/$tag"
+
+# Check local edits in place. Only committed files can enter a release.
+if [[ "$1" != --check ]]; then
+    [[ "$1" == "$version" ]] || fail "Expected version $version from StatusApp/Info.plist"
+    [[ ! -e "$output" && ! -L "$output" ]] || fail "Output already exists: $output"
+    changes=$(git status --porcelain --untracked-files=normal)
+    [[ -z "$changes" ]] || fail "Commit or set aside local changes before packaging a release."
+    commit=$(git rev-parse --verify HEAD)
+    tree=$(git rev-parse "$commit^{tree}")
+fi
+
+work=$(mktemp -d /tmp/horndis-release.XXXXXX)
+trap 'rm -rf -- "$work"' EXIT
+if [[ "$1" != --check ]]; then
+    mkdir "$work/source"
+    git archive "$commit" | tar -xf - -C "$work/source"
+    cd "$work/source"
+fi
+
+# Separate build directories keep native objects out of universal binaries and
+# preserve any captures, benchmarks and earlier packages in the user's build/.
+print "Testing the native build"
+unset VERSION ARCH_FLAGS STATUS_ARCHS PREFIX APPDIR
+make -s -j4 BUILD_DIR="$work/native" test
+"$work/native/horndis" --help >/dev/null
+"$work/native/horndis" help status
+mandoc -Tlint Documentation/horndis.1
+
+print "Building universal binaries for $tag"
+export BUILD_DIR="$work/universal"
+stage="$work/stage"
+make -s -j4 ARCH_FLAGS="-arch arm64 -arch x86_64" STATUS_ARCHS="arm64 x86_64" \
+    install DESTDIR="$stage"
+tool="$BUILD_DIR/horndis"
+app="$BUILD_DIR/HoRNDISStatus.app"
+menu="$app/Contents/MacOS/horndis-status"
+[[ "$("$tool" --version)" == "horndis $version" ]] || fail "CLI version differs from app version"
+[[ "$("$menu" --version)" == "horndis-status $version" ]] || fail "Menu version mismatch"
+[[ "$(plutil -extract CFBundleIconFile raw "$app/Contents/Info.plist")" == HoRNDISStatus ]] || fail "Wrong app icon"
+[[ "$(plutil -extract LSMinimumSystemVersion raw "$app/Contents/Info.plist")" == 11.0 ]] || fail "Unexpected minimum macOS version"
+for binary in "$tool" "$menu"; do
+    for arch in arm64 x86_64; do
+        minos=$(xcrun vtool -arch "$arch" -show-build "$binary" | awk '$1 == "minos" {print $2}')
+        [[ "$minos" == 11.0 ]] || fail "$binary needs a $arch slice targeting macOS 11.0"
+    done
+done
+codesign --verify --strict --all-architectures "$tool"
+codesign --verify --deep --strict --all-architectures "$app"
+
+verify_layout() {
+    local root="$1" bundle="$1/Applications/HoRNDIS Status.app/Contents"
+    test -x "$root/usr/local/bin/horndis"
+    test ! -e "$root/usr/local/bin/horndis-status"
+    test -x "$bundle/MacOS/horndis-status"
+    test -x "$bundle/Resources/horndis-uninstall"
+    test -s "$bundle/Resources/HoRNDISStatus.icns"
+    cmp "$tool" "$root/usr/local/bin/horndis"
+    cmp "$tool" "$bundle/Resources/horndis"
+    cmp "$menu" "$bundle/MacOS/horndis-status"
+    cmp Documentation/horndis.1 "$root/usr/local/share/man/man1/horndis.1"
+}
+verify_layout "$stage"
+
+pkg="HoRNDIS-Userspace-$tag-macos-universal.pkg"
+zip="horndis-$tag-macos-universal.zip"
+Scripts/build-package "$version" "$work/$pkg"
+pkgutil --payload-files "$work/$pkg" > "$work/files"
+if grep -E '(^|/)\._' "$work/files"; then
+    fail "AppleDouble files in package"
+fi
+pkgutil --expand-full "$work/$pkg" "$work/expanded"
+grep -F 'identifier="io.github.noahhhi.horndis.pkg"' "$work/expanded/PackageInfo" | grep -F "version=\"$version\"" >/dev/null
+verify_layout "$work/expanded/Payload"
+codesign --verify --deep --strict --all-architectures "$work/expanded/Payload/Applications/HoRNDIS Status.app"
+test -x "$work/expanded/Scripts/postinstall"
+cmp Packaging/Scripts/postinstall "$work/expanded/Scripts/postinstall"
+
+mkdir "$work/horndis"
+cp "$tool" README.md README.zh-CN.md LICENSE "$work/horndis/"
+cp -R -X "$app" Documentation docs "$work/horndis/"
+ditto -c -k --norsrc --noextattr --noqtn --keepParent "$work/horndis" "$work/$zip"
+ditto -x -k "$work/$zip" "$work/unpacked"
+cmp "$tool" "$work/unpacked/horndis/horndis"
+cmp "$menu" "$work/unpacked/horndis/HoRNDISStatus.app/Contents/MacOS/horndis-status"
+cmp "$tool" "$work/unpacked/horndis/HoRNDISStatus.app/Contents/Resources/horndis"
+codesign --verify --deep --strict --all-architectures "$work/unpacked/horndis/HoRNDISStatus.app"
+
+cd "$work"
+for artifact in "$pkg" "$zip"; do
+    shasum -a 256 "$artifact" > "$artifact.sha256"
+    shasum -a 256 -c "$artifact.sha256"
+done
+
+if [[ "$1" != --check ]]; then
+    mkdir -p "${output:h}"
+    mkdir "$output"
+    cp "$pkg" "$zip" "$pkg.sha256" "$zip.sha256" "$output/"
+    print -r -- "$tree" > "$output/.source-tree"
+    print "Verified $tag from $commit in $output"
+fi

@@ -135,12 +135,14 @@ make test
 sudo ./build/horndis run
 ```
 
-To build a universal release binary with a recent Xcode:
+Run the full local check with a recent Xcode. It tests the native build and
+verifies the universal PKG and ZIP without installing them.
 
 ```sh
-make clean
-make ARCH_FLAGS="-arch arm64 -arch x86_64" STATUS_ARCHS="arm64 x86_64"
+Scripts/build-release --check
 ```
+
+GitHub Actions checks pull requests from forks. Maintainers [build and publish releases locally](CONTRIBUTING.md#preparing-a-release).
 
 ## Compatibility and long-term design
 

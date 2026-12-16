@@ -134,12 +134,13 @@ make test
 sudo ./build/horndis run
 ```
 
-使用较新 Xcode 构建通用二进制：
+使用较新版本的 Xcode 运行完整的本机检查。脚本会测试本机构建，验证双架构通用 PKG 和 ZIP，过程中不会安装软件。
 
 ```sh
-make clean
-make ARCH_FLAGS="-arch arm64 -arch x86_64" STATUS_ARCHS="arm64 x86_64"
+Scripts/build-release --check
 ```
+
+GitHub Actions 只检查来自 fork 的拉取请求。维护者在本机[构建并发布版本](CONTRIBUTING.md#preparing-a-release)。
 
 ## 兼容性与长期设计
 
