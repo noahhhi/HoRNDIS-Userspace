@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+## 0.3.11 - 2026-12-16
+
+- Keep multiple USB reads in flight and batch outgoing frames within the
+  phone's negotiated RNDIS limits to improve throughput and reduce CPU use.
+- Restore the network bridge after rapid USB reconnects and stop outstanding
+  transfers when a session ends. Restrict controls to the active console user.
+- Count completed USB writes in the traffic totals and keep the menu updating
+  once per second during busy transfers.
+- Identify phones using CDC-NCM or CDC-ECM in diagnostics and explain that
+  macOS supports these protocols natively.
+
 ## 0.3.8 - 2026-08-30
 
 - Create a missing `/Library/PrivilegedHelperTools` directory with the standard
