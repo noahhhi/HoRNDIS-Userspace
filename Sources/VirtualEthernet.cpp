@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "VirtualEthernet.hpp"
+#include "BPFRecord.hpp"
 #include "NetworkService.hpp"
 
 #include <cerrno>
@@ -209,9 +210,7 @@ bool VirtualEthernet::open(const std::string& hostInterface,
         close();
         return false;
     }
-    readBuffer_.resize(actualBufferSize);
-    readOffset_ = readBuffer_.size();
-    bpfBufferSize_ = actualBufferSize;
+    // Only the unprivileged agent reads frames and needs a packet buffer.
     std::string persistentError;
     std::string bridge;
     if (ensureNetworkService(bridge, persistentError)) {
@@ -221,7 +220,6 @@ bool VirtualEthernet::open(const std::string& hostInterface,
         }
         if (configureInterface(bridge, {"addm", hostInterface_}, persistentError)) {
             memberInterface_ = hostInterface_;
-            memberAttached_ = true;
             hostInterface_ = bridge;
         }
     }
@@ -251,6 +249,20 @@ bool VirtualEthernet::adoptDescriptor(int descriptor,
         return false;
     }
     bpf_ = descriptor;
+    if (pipe(wake_) < 0) {
+        error = "cannot create BPF wake pipe: " + std::string(std::strerror(errno));
+        close();
+        return false;
+    }
+    for (int fd : wake_) {
+        const int flags = fcntl(fd, F_GETFL);
+        if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0 ||
+            fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) {
+            error = "cannot configure BPF wake pipe: " + std::string(std::strerror(errno));
+            close();
+            return false;
+        }
+    }
     u_int actualBufferSize = 0;
     if (ioctl(bpf_, BIOCGBLEN, &actualBufferSize) < 0 || actualBufferSize == 0) {
         error = "cannot query the inherited BPF buffer size: " +
@@ -258,12 +270,18 @@ bool VirtualEthernet::adoptDescriptor(int descriptor,
         close();
         return false;
     }
-    bpfBufferSize_ = actualBufferSize;
-    readBuffer_.resize(bpfBufferSize_);
-    readOffset_ = readBuffer_.size();
+    readBuffer_.resize(actualBufferSize);
     hostInterface_ = hostInterface;
     transportInterface_ = transportInterface;
     return flush(error);
+}
+
+void VirtualEthernet::interruptRead() {
+    // The reader may be idle in poll when the USB side closes.
+    const char byte = 1;
+    if (wake_[1] >= 0) {
+        while (::write(wake_[1], &byte, 1) < 0 && errno == EINTR) {}
+    }
 }
 
 bool VirtualEthernet::flush(std::string& error) {
@@ -275,9 +293,49 @@ bool VirtualEthernet::flush(std::string& error) {
         error = "cannot flush the BPF bridge: " + std::string(std::strerror(errno));
         return false;
     }
-    readBuffer_.resize(bpfBufferSize_);
-    readOffset_ = readBuffer_.size();
+    pendingRecords_ = {};
+    if (wake_[0] >= 0) {
+        char bytes[64];
+        while (::read(wake_[0], bytes, sizeof(bytes)) > 0 || errno == EINTR) {}
+    }
     return true;
+}
+
+bool VirtualEthernet::syncBridgeMember(bool attach, std::string& error) {
+    // configd can independently add or drop a member after ApplyChanges.
+    // Reconcile both sources of truth, including on DHCP repair.
+    const auto desired = attach ? BridgeMembership::attached : BridgeMembership::empty;
+    const auto other = attach ? BridgeMembership::empty : BridgeMembership::attached;
+    const auto initial = runtimeMembership(hostInterface_, memberInterface_);
+    if (initial != desired && initial != other) {
+        error = "cannot safely change the members of " + hostInterface_;
+        return false;
+    }
+    if (!setNetworkServiceMember(hostInterface_, memberInterface_, attach, error)) return false;
+    // Confirm the result again after configd has had time to apply a previous
+    // transition. A concurrent change to the desired state is also success.
+    int confirmations = 0;
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        const auto state = runtimeMembership(hostInterface_, memberInterface_);
+        if (state == desired) {
+            if (++confirmations == 2) return true;
+        } else if (state == other) {
+            confirmations = 0;
+            std::string operationError;
+            if (!configureInterface(hostInterface_, {attach ? "addm" : "deletem", memberInterface_},
+                                    operationError) &&
+                runtimeMembership(hostInterface_, memberInterface_) != desired) {
+                error = operationError;
+                return false;
+            }
+        } else {
+            error = "unexpected bridge membership on " + hostInterface_;
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    error = "bridge membership did not stabilize on " + hostInterface_;
+    return false;
 }
 
 bool VirtualEthernet::refreshDHCP(std::string& error) {
@@ -289,11 +347,7 @@ bool VirtualEthernet::refreshDHCP(std::string& error) {
         error = "the Ethernet bridge is not open";
         return false;
     }
-    if (!memberInterface_.empty() && !memberAttached_) {
-        if (!setNetworkServiceMember(hostInterface_, memberInterface_, true, error)) return false;
-        if (!configureInterface(hostInterface_, {"addm", memberInterface_}, error)) return false;
-        memberAttached_ = true;
-    }
+    if (!memberInterface_.empty() && !syncBridgeMember(true, error)) return false;
     if (!memberInterface_.empty() &&
         !configureInterface(memberInterface_, {"mtu", "1500", "up"}, error)) return false;
     if (!configureInterface(hostInterface_, {"mtu", "1500", "up"}, error) ||
@@ -313,15 +367,9 @@ bool VirtualEthernet::suspendNetwork(std::string& error) {
     }
     // Drop carrier as well as the lease so Network Settings does not report a
     // paused/unplugged phone as connected until the DHCP lease expires.
-    bool stopped = !memberInterface_.empty() ||
-        runCommand("/usr/sbin/ipconfig", {"set", hostInterface_, "NONE"}, false, error);
-    if (memberAttached_) {
-        stopped = configureInterface(hostInterface_, {"deletem", memberInterface_}, error);
-        if (stopped) memberAttached_ = false;
-    }
-    if (!memberInterface_.empty() && !memberAttached_) {
-        stopped = setNetworkServiceMember(hostInterface_, memberInterface_, false, error) && stopped;
-    }
+    const bool stopped = memberInterface_.empty()
+        ? runCommand("/usr/sbin/ipconfig", {"set", hostInterface_, "NONE"}, false, error)
+        : syncBridgeMember(false, error);
     bool lowered = configureInterface(transportInterface_, {"down"}, error);
     if (!memberInterface_.empty()) {
         lowered = configureInterface(memberInterface_, {"down"}, error) && lowered;
@@ -329,38 +377,27 @@ bool VirtualEthernet::suspendNetwork(std::string& error) {
     return stopped && lowered;
 }
 
-bool VirtualEthernet::readFrame(std::vector<uint8_t>& frame, bool& timedOut, std::string& error) {
+bool VirtualEthernet::readFrame(std::span<const uint8_t>& frame, bool& timedOut, std::string& error) {
     timedOut = false;
-    if (bpf_ < 0) {
+    frame = {};
+    if (bpf_ < 0 || readBuffer_.empty()) {
         error = "BPF Ethernet bridge is not open";
         return false;
     }
 
     while (true) {
-        if (readOffset_ < readBuffer_.size()) {
-            const size_t remaining = readBuffer_.size() - readOffset_;
-            if (remaining < sizeof(bpf_hdr)) {
-                readOffset_ = readBuffer_.size();
-                continue;
-            }
-            const auto* header = reinterpret_cast<const bpf_hdr*>(readBuffer_.data() + readOffset_);
-            const size_t rawRecordLength = header->bh_hdrlen + header->bh_caplen;
-            if (header->bh_hdrlen == 0 || header->bh_hdrlen > remaining ||
-                header->bh_caplen > remaining - header->bh_hdrlen) {
+        if (!pendingRecords_.empty()) {
+            if (!takeBPFRecord(pendingRecords_, frame)) {
+                pendingRecords_ = {};
                 error = "BPF returned a malformed packet record";
                 return false;
             }
-            const size_t alignedRecordLength = BPF_WORDALIGN(rawRecordLength);
-            const size_t recordLength = std::min(alignedRecordLength, remaining);
-            const uint8_t* packet = readBuffer_.data() + readOffset_ + header->bh_hdrlen;
-            frame.assign(packet, packet + header->bh_caplen);
-            readOffset_ += recordLength;
             return true;
         }
 
-        pollfd descriptor{bpf_, POLLIN, 0};
-        const int pollResult = poll(&descriptor, 1, 500);
-        if (pollResult == 0) {
+        pollfd descriptors[] = {{bpf_, POLLIN, 0}, {wake_[0], POLLIN, 0}};
+        const int pollResult = poll(descriptors, 2, 500);
+        if (pollResult == 0 || (pollResult > 0 && descriptors[1].revents)) {
             timedOut = true;
             return false;
         }
@@ -372,7 +409,6 @@ bool VirtualEthernet::readFrame(std::vector<uint8_t>& frame, bool& timedOut, std
             error = "BPF poll failed: " + std::string(std::strerror(errno));
             return false;
         }
-        readBuffer_.resize(bpfBufferSize_);
         const ssize_t count = ::read(bpf_, readBuffer_.data(), readBuffer_.size());
         if (count < 0) {
             if (errno == EINTR || errno == EAGAIN) {
@@ -382,8 +418,7 @@ bool VirtualEthernet::readFrame(std::vector<uint8_t>& frame, bool& timedOut, std
             error = "BPF read failed: " + std::string(std::strerror(errno));
             return false;
         }
-        readBuffer_.resize(static_cast<size_t>(count));
-        readOffset_ = 0;
+        pendingRecords_ = std::span(readBuffer_).first(static_cast<size_t>(count));
         if (count == 0) {
             timedOut = true;
             return false;
@@ -391,7 +426,7 @@ bool VirtualEthernet::readFrame(std::vector<uint8_t>& frame, bool& timedOut, std
     }
 }
 
-bool VirtualEthernet::writeFrame(const std::vector<uint8_t>& frame, std::string& error) {
+bool VirtualEthernet::writeFrame(std::span<const uint8_t> frame, std::string& error) {
     if (bpf_ < 0) {
         error = "BPF Ethernet bridge is not open";
         return false;
@@ -409,19 +444,21 @@ bool VirtualEthernet::writeFrame(const std::vector<uint8_t>& frame, std::string&
 }
 
 void VirtualEthernet::close() {
+    for (int& fd : wake_) {
+        if (fd >= 0) ::close(fd);
+        fd = -1;
+    }
     if (bpf_ >= 0) {
         ::close(bpf_);
         bpf_ = -1;
     }
+    pendingRecords_ = {};
     readBuffer_.clear();
-    readOffset_ = 0;
-    bpfBufferSize_ = 0;
     if (ownsInterfaces_ && geteuid() == 0) {
         std::string ignored;
         if (!hostInterface_.empty()) {
             if (!memberInterface_.empty()) {
-                if (memberAttached_) (void)configureInterface(hostInterface_, {"deletem", memberInterface_}, ignored);
-                (void)setNetworkServiceMember(hostInterface_, memberInterface_, false, ignored);
+                (void)syncBridgeMember(false, ignored);
                 (void)runCommand("/sbin/ifconfig", {memberInterface_, "destroy"}, true, ignored);
             } else {
                 (void)runCommand("/usr/sbin/ipconfig", {"set", hostInterface_, "NONE"}, true, ignored);
@@ -436,7 +473,6 @@ void VirtualEthernet::close() {
     ownsInterfaces_ = false;
     hostInterface_.clear();
     memberInterface_.clear();
-    memberAttached_ = false;
     transportInterface_.clear();
 }
 

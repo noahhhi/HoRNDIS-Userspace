@@ -65,7 +65,9 @@ static bool requestOperation(int descriptor, SupervisorRequest operation, std::s
         return true;
     }
     if (response == kSupervisorFailure) {
-        error = "the root supervisor could not start DHCP; see /var/log/horndis.log";
+        error = operation == SupervisorRequest::suspendNetwork
+            ? "the root supervisor could not suspend networking. See /var/log/horndis.log"
+            : "the root supervisor could not start DHCP. See /var/log/horndis.log";
         return false;
     }
     error = "the root supervisor returned an invalid DHCP response";

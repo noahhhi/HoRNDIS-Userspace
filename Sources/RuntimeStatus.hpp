@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <sys/types.h>
 
 namespace horndis {
 
@@ -50,13 +51,16 @@ public:
         std::chrono::steady_clock::duration periodicInterval =
             std::chrono::seconds(5));
 
-    bool publish(const RuntimeStatus& status, std::string& error, bool force = false);
+    bool publish(const RuntimeStatus& status, std::string& error, bool force = false,
+                 std::optional<uid_t> reader = std::nullopt);
 
 private:
     RuntimeStatusPublicationPolicy policy_;
 };
 
-bool publishRuntimeStatus(const RuntimeStatus& status, std::string& error);
+bool publishRuntimeStatusAt(int directory, const RuntimeStatus& status,
+                            std::string& error, std::optional<uid_t> reader = std::nullopt);
+bool prepareRuntimeDirectory(uid_t user, gid_t group, std::string& error);
 void removeRuntimeStatus();
 
 // Exposed for tests: the exact JSON document published to status.json.

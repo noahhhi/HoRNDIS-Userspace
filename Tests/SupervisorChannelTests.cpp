@@ -39,7 +39,8 @@ void testResponse(bool supervisorSuccess, bool suspend = false) {
     if (supervisorSuccess) {
         assert(agentError.empty());
     } else {
-        assert(agentError.find("could not start DHCP") != std::string::npos);
+        assert(agentError.find(suspend ? "could not suspend networking" : "could not start DHCP")
+               != std::string::npos);
     }
 }
 

@@ -1,13 +1,80 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "RNDISProtocol.hpp"
 
+#include <array>
 #include <cassert>
 #include <cstdint>
 #include <iostream>
 
 using namespace horndis::rndis;
 
+static void testTransferLayout() {
+    const std::vector<uint8_t> a(61, 0xaa), b(88, 0xbb), c(60, 0xcc);
+    const std::array<Frame, 3> frames{a, b, c};
+    InitializeResult limits{15, 23700, 4};
+    auto layout = planTransfer(frames, limits, 512);
+    // 105 -> 112, 132 -> 144, 104 -> unpadded last packet.
+    assert(layout.count == 3 && layout.ethernetBytes == 209 && layout.wireBytes == 360);
+    std::vector<uint8_t> wire(layout.wireBytes, 0xff);
+    assert(wrapTransfer(frames, layout, wire));
+    assert(load32(wire, 4) == 112 && load32(wire, 12) == a.size());
+    assert(load32(wire, 116) == 144 && load32(wire, 124) == b.size());
+    assert(load32(wire, 260) == 104 && load32(wire, 268) == c.size());
+    for (size_t i = 105; i < 112; ++i) assert(wire[i] == 0);
+    for (size_t i = 244; i < 256; ++i) assert(wire[i] == 0);
+    std::string error;
+    const auto result = unwrapEthernetFrames(wire, error);
+    assert(error.empty() && result.size() == 3 && result[0] == a && result[1] == b && result[2] == c);
+    assert(!wrapTransfer(frames, layout, std::span(wire).first(359)));
+    assert(!wrapTransfer(std::span(frames).first(2), layout, wire));
+    auto invalid = layout;
+    invalid.alignment = 3;
+    assert(!wrapTransfer(frames, invalid, wire));
+
+    limits.maxPacketsPerTransfer = 2;
+    layout = planTransfer(frames, limits, 512);
+    assert(layout.count == 2 && layout.wireBytes == 244);
+    limits.maxTransferSize = 243;
+    layout = planTransfer(frames, limits, 512);
+    assert(layout.count == 1 && layout.wireBytes == 105);
+    limits.maxTransferSize = 104;
+    assert(!planTransfer(frames, limits, 512).count);
+    limits = {1, 4096, 0};
+    assert(planTransfer(frames, limits, 512).count == 1);
+    limits = {UINT32_MAX, UINT32_MAX, UINT32_MAX};
+    assert(planTransfer(frames, limits, 512).count == 1);
+    limits.packetAlignmentFactor = 7;
+    std::array<Frame, kMaxBatchFrames + 2> many;
+    many.fill(a);
+    assert(planTransfer(many, limits, 512).count == kMaxBatchFrames);
+    assert(!planTransfer({}, limits, 512).count);
+
+    // A USB terminator is excluded from both MessageLength and traffic totals.
+    const std::vector<uint8_t> exact(512 - kPacketHeaderSize, 0x42);
+    const std::array<Frame, 1> aligned{exact};
+    layout = planTransfer(aligned, limits, 512);
+    assert(layout.wireBytes == 513 && layout.ethernetBytes == exact.size());
+    wire.assign(layout.wireBytes, 0xff);
+    assert(wrapTransfer(aligned, layout, wire));
+    assert(load32(wire, 4) == 512 && wire.back() == 0);
+    limits.maxTransferSize = 512;
+    assert(!planTransfer(aligned, limits, 512).count);
+
+    // The second frame ends on a USB boundary. Split a batch if its
+    // terminator would exceed the advertised transfer limit.
+    limits = {2, 512, 4};
+    const std::vector<uint8_t> last(512 - 112 - kPacketHeaderSize, 0x56);
+    const std::array<Frame, 2> endsOnBoundary{a, last};
+    assert(planTransfer(endsOnBoundary, limits, 512).count == 1);
+    ++limits.maxTransferSize;
+    layout = planTransfer(endsOnBoundary, limits, 512);
+    assert(layout.count == 2 && layout.wireBytes == 513);
+    assert(wrapTransfer(endsOnBoundary, layout, wire));
+    assert(wire.back() == 0 && load32(wire, 116) == 400);
+}
+
 int main() {
+    testTransferLayout();
     const auto initialize = makeInitialize(7, 32768);
     assert(initialize.size() == 24);
     assert(load32(initialize, 0) == kInitializeMessage);
@@ -19,6 +86,10 @@ int main() {
     assert(packet.size() == 58);
     assert(load32(packet, 8) == 36);
     assert(load32(packet, 12) == ethernet.size());
+    std::vector<uint8_t> output(packet.size(), 0xff);
+    assert(!wrapEthernetFrame(ethernet, std::span(output).first(packet.size() - 1)));
+    assert(wrapEthernetFrame(ethernet, std::span(output)));
+    assert(output == packet);
 
     std::string error;
     const auto frames = unwrapEthernetFrames(packet, error);
@@ -44,6 +115,13 @@ int main() {
     assert(aggregateFrames.size() == 2);
     assert(aggregateFrames[0] == oddLengthEthernet);
     assert(aggregateFrames[1] == ethernet);
+    std::vector<std::span<const uint8_t>> views;
+    assert(ethernetFrameViews(aggregate, views, error));
+    assert(views.size() == 2);
+    assert(views[0].data() == aggregate.data() + kPacketHeaderSize);
+    assert(views[0].size() == oddLengthEthernet.size());
+    assert(views[1].data() == aggregate.data() + oddPacket.size() + kPacketHeaderSize);
+    assert(views[1].size() == ethernet.size());
 
     std::vector<uint8_t> queryResponse(30, 0);
     store32(queryResponse, 0, kQueryComplete);
@@ -100,6 +178,12 @@ int main() {
     assert(unwrapEthernetFrames(badOffset, error).empty());
     assert(!error.empty());
 
+    std::vector<uint8_t> headerOverlap = packet;
+    store32(headerOverlap, 8, 35);
+    error.clear();
+    assert(!ethernetFrameViews(headerOverlap, views, error));
+    assert(!error.empty() && views.empty());
+
     std::vector<uint8_t> badDataLength = packet;
     store32(badDataLength, 12, static_cast<uint32_t>(packet.size())); // spills past the message
     error.clear();
@@ -118,6 +202,12 @@ int main() {
     error.clear();
     assert(unwrapEthernetFrames(secondFrameCorrupt, error).empty()); // reject whole transfer
     assert(!error.empty());
+    error.clear();
+    assert(!ethernetFrameViews(secondFrameCorrupt, views, error));
+    assert(!error.empty() && views.empty());
+    error.clear();
+    assert(ethernetFrameViews(packet, views, error));
+    assert(views.size() == 1 && views[0].data() == packet.data() + kPacketHeaderSize);
 
     auto failedQuery = queryResponse;
     store32(failedQuery, 12, 0xc0000001); // generic RNDIS failure status

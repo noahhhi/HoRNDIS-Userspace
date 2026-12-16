@@ -91,10 +91,11 @@ unprivileged data agent
 ```
 
 - `IOUSBHost` claims only the RNDIS control and data interfaces. ADB stays on its separate USB interface.
+- The data agent queues four USB reads and up to eight writes. If the phone supports multipacket transfers, a write can carry up to four frames from one BPF read. A single frame goes out immediately.
 - A paired `feth` device gives macOS a normal Ethernet interface while BPF exchanges raw frames with the daemon. HoRNDIS exclusively creates an unused pair, preferring `feth99`/`feth98` and scanning downward if another application already owns either name.
 - The network adapter first uses public `SystemConfiguration`. Current macOS does not expose dynamically cloned feth devices there, so it falls back to the system `ipconfig` DHCP client and recreates that temporary service on every connection.
 - The RNDIS implementation runs in user space rather than as a kernel extension, so no recovery-mode change or SIP change is required.
-- A small root supervisor performs only the operations macOS reserves for root: create/configure feth, start DHCP, and open one BPF descriptor. It passes that already-open descriptor plus a fixed DHCP-refresh request channel to a permanently unprivileged child running as the current console user; the channel carries no packet data or command arguments.
+- The root supervisor configures the interfaces and passes one open BPF descriptor to a data agent running as the current console user. The agent can request a DHCP refresh or network suspension. Switching users ends the previous session.
 - USB discovery, RNDIS parsing, packet forwarding, runtime status, and menu control all execute in that unprivileged data agent. The root supervisor does not parse device-controlled traffic.
 - The optional menu bar process is also unprivileged and isolated from the data path. Quitting it cannot disconnect the USB network.
 

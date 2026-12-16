@@ -16,7 +16,7 @@ root LaunchDaemon supervisor
   ├─ register an owned Network Service/bridge (direct feth fallback)
   ├─ start system DHCP on the selected macOS-facing interface
   ├─ open and bind one BPF descriptor
-  └─ fork + exec, pass that descriptor and a fixed DHCP-refresh channel
+  └─ fork + exec, pass that descriptor and a private control channel
                     │
                     ▼
 console-user data agent
@@ -30,13 +30,17 @@ console-user Swift menu bar
   └─ read status and request pause/resume
 ```
 
-The child permanently drops supplementary groups, group ID, and user ID before `exec`. It cannot reopen BPF devices, reconfigure interfaces, modify the installed helper, or regain root. After each successful RNDIS initialization, it sends one fixed `refresh DHCP` request and waits for a one-byte success/failure response before reporting the session as connected. The request carries no interface name, command arguments, packet content, or other device-controlled data. The root supervisor validates the fixed request, raises both prevalidated feth interfaces, restarts the macOS DHCP client, and then blocks on the channel again. It never receives or parses USB-controlled bytes.
+Before `exec`, the child drops root privileges and takes the console user's UID and primary group. It receives one open BPF descriptor. The private channel accepts two one-byte requests, refresh DHCP and suspend networking. Neither carries interface names, command arguments or packet content. USB parsing stays in the user process.
+
+After RNDIS initialization, the agent flushes old frames and waits for the supervisor to acknowledge the DHCP request. That acknowledgement means the DHCP client has started. Obtaining a lease can take longer. The supervisor checks actual bridge membership when reconnecting or repairing a lost lease, since macOS can change it asynchronously.
 
 This per-session handshake prevents a boot-order race in which macOS networking clears the temporary DHCP state after the LaunchDaemon's initial setup but before an Android device connects. If the privileged refresh fails, the data agent publishes an error and retries instead of leaving the menu indefinitely at **Configuring DHCP**.
 
 Automatic selection prefers `feth99`/`feth98`, then scans downward in odd/even pairs. A pair is eligible only when both names are absent. HoRNDIS never adopts, reconfigures, or destroys an interface that already existed; it removes only the pair created by the current supervisor. Explicit environment overrides remain available but must name two absent, distinct `feth<number>` interfaces.
 
-The runtime directory is assigned to the current console user after privileged setup with mode `0700`. Status and control endpoints use mode `0600`. The local control socket additionally validates the connecting peer against the current console user.
+The supervisor watches for console changes, agent exit and channel activity. At a user switch it stops the old agent, suspends networking and reclaims the runtime directory. It clears the directory ACL and removes the previous status and control entries before assigning the directory to the next console user with mode `0700`.
+
+Status and control endpoints use mode `0600`. The publisher creates a new file relative to the open directory, sets ownership through the file descriptor and atomically renames the result. A dedicated control thread checks the peer's UID and verifies that the agent still belongs to the active console user. A menu observation requests an immediate snapshot and keeps one-second updates active for three seconds. The menu renews this request while open.
 
 ## Installation lifecycle
 

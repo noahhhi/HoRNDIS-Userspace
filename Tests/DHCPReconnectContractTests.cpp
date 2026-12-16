@@ -32,11 +32,12 @@ int main(int argc, char* argv[]) {
     const size_t refresh = require(
         mainSource, "if (!horndis::requestDHCPRefresh(supervisorDescriptor, error))");
     const size_t connected = require(mainSource, "runtimeStatus.state = \"connected\"");
-    assert(initialize < refresh);
+    const size_t flush = require(mainSource, "if (!ethernet.flush(error))");
+    assert(initialize < flush && flush < refresh);
     assert(refresh < connected);
 
     require(mainSource, "success = ethernet.refreshDHCP(error)");
-    require(mainSource, "superviseAgentDHCP(supervisorDescriptor, ethernet)");
+    require(mainSource, "superviseAgentDHCP(supervisorDescriptor, ethernet, agent, *identity)");
 
     // The connected session must probe IPv4 liveness and repair a stripped
     // address through the supervisor channel, with a grace period so the
