@@ -300,7 +300,7 @@ int printStatus() {
 int probe() {
     const auto devices = horndis::RNDISUSBTransport::scan();
     if (devices.empty()) {
-        std::cout << "No RNDIS, CDC-ECM, or CDC-NCM USB network interface found.\n";
+        std::cout << "No USB network interface found.\n";
         return 2;
     }
     for (size_t index = 0; index < devices.size(); ++index) {
@@ -310,7 +310,7 @@ int probe() {
                   << hexadecimal(device.vendorId, 4) << ":" << hexadecimal(device.productId, 4)
                   << " interfaces=" << static_cast<unsigned>(device.controlInterfaceNumber) << "/"
                   << static_cast<unsigned>(device.dataInterfaceNumber);
-        std::cout << (device.supported ? " [supported]" : " [detected; backend pending]") << '\n';
+        std::cout << (device.supported ? " [supported]" : " [native macOS support, no HoRNDIS required]") << '\n';
     }
     return 0;
 }

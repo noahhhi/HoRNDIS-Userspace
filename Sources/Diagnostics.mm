@@ -323,7 +323,7 @@ std::string usbSummary() {
     std::ostringstream output;
     const auto devices = RNDISUSBTransport::scan();
     if (devices.empty()) {
-        return "No RNDIS, CDC-ECM, or CDC-NCM USB networking function detected.\n";
+        return "No USB networking function detected.\n";
     }
     for (size_t index = 0; index < devices.size(); ++index) {
         const auto& device = devices[index];
@@ -332,7 +332,7 @@ std::string usbSummary() {
                << " pid=0x" << std::setw(4) << device.productId
                << std::dec << " interfaces=" << static_cast<unsigned>(device.controlInterfaceNumber)
                << '/' << static_cast<unsigned>(device.dataInterfaceNumber)
-               << (device.supported ? " supported" : " backend-pending") << '\n';
+               << (device.supported ? " supported" : " native macOS support, no HoRNDIS required") << '\n';
     }
     return redact(output.str());
 }

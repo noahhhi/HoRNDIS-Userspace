@@ -245,7 +245,7 @@ std::vector<USBDeviceInfo> RNDISUSBTransport::scan() {
 bool RNDISUSBTransport::open(const USBDeviceInfo& device, std::string& error) {
     close();
     if (device.protocol != USBNetworkProtocol::RNDIS) {
-        error = std::string(protocolName(device.protocol)) + " was detected but is not implemented yet";
+        error = std::string(protocolName(device.protocol)) + " is supported natively by macOS; HoRNDIS is not needed";
         return false;
     }
 
