@@ -9,7 +9,9 @@ HoRNDIS runs the Android USB tethering data path in user space rather than the k
 
 [User guide](docs/USER_GUIDE.md) · [Report a bug](docs/BUG_REPORTING.md) · [Privilege model](docs/PRIVILEGE_MODEL.md) · [Known limitations](docs/LIMITATIONS.md) · [Menu UI contract](docs/MENU_UI_GUIDELINES.md)
 
-> **Preview:** RNDIS is implemented and tested with a Pixel 4 XL. CDC-ECM and CDC-NCM devices are detected so future transports can be added without replacing the macOS network backend.
+> **Preview:** HoRNDIS provides RNDIS support and has been tested with a Pixel 4 XL.
+>
+> Some newer Android phones use CDC-NCM or CDC-ECM for USB tethering. macOS supports both protocols natively, so you don’t need to install HoRNDIS for those phones.
 
 Current reference test: Apple Silicon Mac running macOS 27.0, Pixel 4 XL running Android 13, RNDIS interfaces 0/1 alongside ADB interface 2. USB initialization, DHCP, ARP, aggregated RNDIS frames, ICMP, and bidirectional TCP payloads are covered by local or device tests.
 
@@ -145,10 +147,9 @@ The project deliberately separates four concerns: USB discovery, network protoco
 
 That boundary makes the likely future paths incremental:
 
-1. Add CDC-NCM and CDC-ECM transports while retaining the same Ethernet backend.
-2. Add a `utun` layer-3 backend if Apple ever removes the feth cloner; ARP/DHCP adaptation would live only in that backend.
-3. Replace the current feth DHCP compatibility path with the `utun` backend or a small built-in DHCP adapter.
-4. Add an optional libusb transport if IOUSBHost behavior diverges on a future macOS release.
+1. Add a `utun` layer-3 backend if Apple ever removes the feth cloner; ARP/DHCP adaptation would live only in that backend.
+2. Replace the current feth DHCP compatibility path with the `utun` backend or a small built-in DHCP adapter.
+3. Add an optional libusb transport if IOUSBHost behavior diverges on a future macOS release.
 
 RNDIS currently supports Android gadget layouts `e0/01/03`, `02/02/ff`, and `ef/04/01`, paired with a CDC data interface. Reports for other Android vendors are welcome.
 

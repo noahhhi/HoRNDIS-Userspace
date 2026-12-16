@@ -4,6 +4,8 @@
 
 - macOS 11 or later on Apple silicon or Intel.
 - An Android device that exposes a supported RNDIS USB control/data pair.
+
+  Some newer phones use CDC-NCM or CDC-ECM for USB tethering. macOS supports both natively, so you don’t need to install HoRNDIS for those phones.
 - A data-capable USB cable.
 - Administrator authorization once when installing or upgrading the network service.
 

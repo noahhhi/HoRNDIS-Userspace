@@ -4,6 +4,8 @@
 
 - macOS 11 或更高版本，支持 Apple 芯片与 Intel Mac。
 - Android 设备能够提供 RNDIS USB 控制和数据接口。
+
+  部分新款手机使用 CDC-NCM 或 CDC-ECM 进行 USB 网络共享。macOS 原生支持这两种协议，使用它们时无需安装 HoRNDIS。
 - 支持数据传输的 USB 线缆。
 - 安装或升级后台网络服务时进行一次管理员认证。
 

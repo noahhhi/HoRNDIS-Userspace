@@ -8,7 +8,7 @@
 
 ## USB protocols and devices
 
-- RNDIS is implemented. CDC-ECM and CDC-NCM functions are detected but their data backends are not implemented yet.
+- Some newer Android phones use CDC-NCM or CDC-ECM for USB tethering. macOS supports both protocols natively, so you don’t need to install HoRNDIS for those phones.
 - Android gadget layouts `e0/01/03`, `02/02/ff`, and `ef/04/01` paired with a CDC data interface are recognized. Vendor-specific layouts may need a descriptor report and code update.
 - The RNDIS interfaces are claimed exclusively. ADB remains available only when Android exposes it as a separate USB interface.
 

@@ -9,7 +9,9 @@ HoRNDIS 的 Android USB 网络共享数据路径运行在用户态而非内核�
 
 [用户手册](docs/USER_GUIDE.zh-CN.md) · [反馈 Bug](docs/BUG_REPORTING.zh-CN.md) · [权限模型](docs/PRIVILEGE_MODEL.md) · [已知限制](docs/LIMITATIONS.md) · [菜单栏 UI 规范](docs/MENU_UI_GUIDELINES.md)
 
-> **预览版本：** RNDIS 已在 Pixel 4 XL 上实现并测试。工具也能识别 CDC-ECM 和 CDC-NCM 设备，以便未来在保留 macOS 网络后端的情况下增加新的传输协议。
+> **预览版本：** HoRNDIS 提供 RNDIS 支持，已在 Pixel 4 XL 上测试。
+>
+> 部分新款 Android 手机使用 CDC-NCM 或 CDC-ECM 进行 USB 网络共享。macOS 原生支持这两种协议，使用它们时无需安装 HoRNDIS。
 
 当前参考测试环境：运行 macOS 27.0 的 Apple 芯片 Mac，以及运行 Android 13 的 Pixel 4 XL；RNDIS 使用接口 0/1，ADB 保留接口 2。USB 初始化、DHCP、ARP、聚合 RNDIS 帧、ICMP 和双向 TCP 负载均由本地或设备测试覆盖。
 
@@ -144,10 +146,9 @@ make ARCH_FLAGS="-arch arm64 -arch x86_64" STATUS_ARCHS="arm64 x86_64"
 
 这项边界设计让未来的演进可以保持增量：
 
-1. 增加 CDC-NCM 和 CDC-ECM 传输，同时保留相同的以太网后端。
-2. 如果 Apple 将来移除 feth 克隆接口，增加 `utun` 三层后端；ARP/DHCP 适配仅存在于该后端。
-3. 用 `utun` 后端或小型内置 DHCP 适配器替换当前 feth DHCP 兼容路径。
-4. 如果未来 macOS 的 IOUSBHost 行为出现差异，增加可选 libusb 传输。
+1. 如果 Apple 将来移除 feth 克隆接口，增加 `utun` 三层后端；ARP/DHCP 适配仅存在于该后端。
+2. 用 `utun` 后端或小型内置 DHCP 适配器替换当前 feth DHCP 兼容路径。
+3. 如果未来 macOS 的 IOUSBHost 行为出现差异，增加可选 libusb 传输。
 
 RNDIS 目前支持与 CDC 数据接口配对的 Android gadget 布局 `e0/01/03`、`02/02/ff` 和 `ef/04/01`，欢迎反馈其他 Android 厂商的设备情况。
 
