@@ -14,4 +14,6 @@ Keep USB protocol parsing independent from Objective-C frameworks where practica
 
 For an optional hardware check, build with `make build/usb-device-tests`. Connect one Android phone with RNDIS tethering enabled and pause HoRNDIS in the menu bar. Run `build/usb-device-tests --device` as the logged-in user. It checks DHCP offers, completed writes, cancellation and reopening the device. Resume HoRNDIS afterwards and verify that macOS obtains a DHCP lease.
 
+For throughput changes, alternate baseline and candidate runs on the same phone and USB connection. Bind the local TCP test to the tether interface, verify payload length and digest in both directions, and report the median throughput and agent CPU seconds per 100 MiB. Check simultaneous traffic, idle wakeup, reconnect and status updates separately. A large USB write must respect the phone's negotiated packet count, byte limit and alignment.
+
 Keep the Swift/AppKit status process optional and unprivileged. It must not become part of the packet data path, and menu actions must not introduce recurring administrator prompts. Use system frameworks and SF Symbols instead of third-party UI dependencies.

@@ -31,6 +31,7 @@ public:
     void interruptRead();
     // Borrowed until the next read, flush, or close.
     bool readFrame(std::span<const uint8_t>& frame, bool& timedOut, std::string& error);
+    bool hasBufferedFrames() const { return !pendingRecords_.empty(); }
     bool writeFrame(std::span<const uint8_t> frame, std::string& error);
     void close();
 

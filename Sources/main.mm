@@ -3,6 +3,7 @@
 #import <SystemConfiguration/SystemConfiguration.h>
 
 #include "USBTransport.hpp"
+#include "RNDISProtocol.hpp"
 #include "VirtualEthernet.hpp"
 #include "ServiceManager.hpp"
 #include "RuntimeStatus.hpp"
@@ -12,6 +13,7 @@
 #include "SupervisorChannel.hpp"
 #include "SessionMonitor.hpp"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <csignal>
@@ -503,15 +505,23 @@ int runAgent(int bpfDescriptor,
             auto lastAddressSeen = lastAddressProbe;
             auto lastDhcpRepair = lastAddressProbe;
             std::thread outbound([&] {
+                std::array<horndis::rndis::Frame, horndis::rndis::kMaxBatchFrames> frames;
                 while (gRunning.load() && sessionRunning.load()) {
-                    std::span<const uint8_t> frame;
                     bool timedOut = false;
                     if (usb.hasWriteError(outboundError)) break;
-                    if (!ethernet.readFrame(frame, timedOut, outboundError)) {
+                    if (!ethernet.readFrame(frames[0], timedOut, outboundError)) {
                         if (timedOut) continue;
                         break;
                     }
-                    if (!sessionRunning.load() || !usb.writeEthernetFrame(frame, outboundError)) break;
+                    // Drain only the current BPF buffer. Reading a new batch
+                    // would invalidate these views and delay sparse traffic.
+                    size_t count = 1;
+                    while (count < frames.size() && ethernet.hasBufferedFrames()) {
+                        if (!ethernet.readFrame(frames[count], timedOut, outboundError)) break;
+                        ++count;
+                    }
+                    if (!outboundError.empty() || !sessionRunning.load() ||
+                        !usb.writeEthernetFrames(std::span(frames).first(count), outboundError)) break;
                 }
                 if (sessionRunning.exchange(false)) usb.cancel();
             });

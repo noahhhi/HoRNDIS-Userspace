@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include "RNDISProtocol.hpp"
+
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -42,6 +44,7 @@ public:
     // an owned USB buffer before returning, even though completion is async.
     bool readEthernetFrame(std::span<const uint8_t>& frame, bool& timedOut, std::string& error);
     bool writeEthernetFrame(std::span<const uint8_t> frame, std::string& error);
+    bool writeEthernetFrames(std::span<const rndis::Frame> frames, std::string& error);
     uint64_t transmittedBytes() const;
     bool hasWriteError(std::string& error) const;
     // May interrupt active I/O. Join all workers before close or reopening.
@@ -52,10 +55,10 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
     uint32_t nextRequestId_ = 1;
-    uint32_t maxTransferSize_ = 16384;
-    std::vector<std::span<const uint8_t>> inputFrames_;
+    std::vector<rndis::Frame> inputFrames_;
     size_t nextInputFrame_ = 0;
 
+    bool submitRead(size_t slot, std::string& error);
     bool exchangeControl(const std::vector<uint8_t>& request,
                          std::vector<uint8_t>& response,
                          std::string& error);

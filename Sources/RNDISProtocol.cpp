@@ -125,6 +125,56 @@ std::vector<uint8_t> makeKeepalive(uint32_t requestId) {
     return message;
 }
 
+TransferLayout planTransfer(std::span<const Frame> frames, const InitializeResult& limits,
+                            size_t endpointSize) {
+    TransferLayout layout;
+    // RNDIS allows alignment factors 0..7. Fall back to a single frame on
+    // an invalid response, without shifting by a device-controlled value.
+    size_t count = 1;
+    if (limits.packetAlignmentFactor <= 7) {
+        layout.alignment = size_t{1} << limits.packetAlignmentFactor;
+        count = std::clamp<size_t>(limits.maxPacketsPerTransfer, 1, kMaxBatchFrames);
+    }
+    const size_t maxBytes = std::min<size_t>(limits.maxTransferSize, 1024 * 1024);
+    size_t offset = 0;
+    for (const auto frame : frames.first(std::min(count, frames.size()))) {
+        if (frame.empty() || frame.size() > maxBytes) break;
+        const auto end = offset + kPacketHeaderSize + frame.size();
+        // A full final USB packet needs a one-byte terminator outside the
+        // last RNDIS message. Other padding belongs to the preceding message.
+        const auto wireBytes = end + (endpointSize && end % endpointSize == 0);
+        if (wireBytes > maxBytes) break;
+        layout.wireBytes = wireBytes;
+        layout.ethernetBytes += frame.size();
+        ++layout.count;
+        offset = (end + layout.alignment - 1) & ~(layout.alignment - 1);
+    }
+    return layout;
+}
+
+bool wrapTransfer(std::span<const Frame> frames, const TransferLayout& layout,
+                  std::span<uint8_t> output) {
+    if (layout.count == 0 || layout.count > frames.size() || layout.count > kMaxBatchFrames ||
+        output.size() != layout.wireBytes || layout.alignment == 0 || layout.alignment > 128 ||
+        (layout.alignment & (layout.alignment - 1)) != 0) return false;
+    for (size_t i = 0; i < layout.count; ++i) {
+        const auto frame = frames[i];
+        if (frame.size() > output.size()) return false;
+        const auto raw = kPacketHeaderSize + frame.size();
+        const auto length = i + 1 == layout.count ? raw :
+            (raw + layout.alignment - 1) & ~(layout.alignment - 1);
+        if (length > output.size() || !wrapEthernetFrame(frame, output.first(raw))) return false;
+        if (length != raw) {
+            store32(output, 4, static_cast<uint32_t>(length));
+            std::fill(output.begin() + raw, output.begin() + length, 0);
+        }
+        output = output.subspan(length);
+    }
+    if (output.size() > 1) return false;
+    if (!output.empty()) output.front() = 0;
+    return true;
+}
+
 bool wrapEthernetFrame(std::span<const uint8_t> frame, std::span<uint8_t> message) {
     if (frame.size() > std::numeric_limits<uint32_t>::max() - kPacketHeaderSize ||
         message.size() != kPacketHeaderSize + frame.size()) {

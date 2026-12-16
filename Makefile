@@ -135,7 +135,7 @@ $(DIAGNOSTICS_PRIVACY_CONTRACT_TEST): Tests/DiagnosticsPrivacyContractTests.cpp
 	@mkdir -p $(@D)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
-$(DIAGNOSTICS_REDACTION_TEST): Tests/DiagnosticsRedactionTests.mm Sources/Diagnostics.mm Sources/USBTransport.mm Sources/RNDISProtocol.cpp Sources/Diagnostics.hpp Sources/USBTransport.hpp Sources/USBWriteQueue.hpp Sources/RNDISProtocol.hpp
+$(DIAGNOSTICS_REDACTION_TEST): Tests/DiagnosticsRedactionTests.mm Sources/Diagnostics.mm Sources/USBTransport.mm Sources/RNDISProtocol.cpp Sources/Diagnostics.hpp Sources/USBTransport.hpp Sources/USBReadQueue.hpp Sources/USBWriteQueue.hpp Sources/RNDISProtocol.hpp
 	@mkdir -p $(@D)
 	$(CXX) $(CXXFLAGS) Tests/DiagnosticsRedactionTests.mm Sources/Diagnostics.mm Sources/USBTransport.mm Sources/RNDISProtocol.cpp $(LDFLAGS) -o $@
 
@@ -186,9 +186,13 @@ $(BUILD_DIR)/network-service-tests: Tests/NetworkServiceTests.cpp Sources/Networ
 	@mkdir -p $(@D)
 	$(CXX) $(CXXFLAGS) $(filter %.cpp,$^) $(LDFLAGS) -o $@
 
-$(BUILD_DIR)/usb-device-tests: Tests/USBDeviceTests.mm Sources/USBTransport.mm Sources/RNDISProtocol.cpp Sources/USBTransport.hpp Sources/USBWriteQueue.hpp Sources/RNDISProtocol.hpp
+$(BUILD_DIR)/usb-device-tests: Tests/USBDeviceTests.mm Sources/USBTransport.mm Sources/RNDISProtocol.cpp Sources/USBTransport.hpp Sources/USBReadQueue.hpp Sources/USBWriteQueue.hpp Sources/RNDISProtocol.hpp
 	@mkdir -p $(@D)
 	$(CXX) $(CXXFLAGS) $(filter %.mm %.cpp,$^) $(LDFLAGS) -o $@
+
+$(BUILD_DIR)/usb-read-queue-tests: Tests/USBReadQueueTests.cpp Sources/USBReadQueue.hpp
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $< -o $@
 
 $(BUILD_DIR)/usb-write-queue-tests: Tests/USBWriteQueueTests.cpp Sources/USBWriteQueue.hpp
 	@mkdir -p $(@D)
@@ -209,7 +213,8 @@ $(BUILD_DIR)/bpf-record-tests: Tests/BPFRecordTests.cpp Sources/BPFRecord.hpp
 .PHONY: test-data-path
 test: test-data-path
 
-test-data-path: $(BUILD_DIR)/usb-write-queue-tests $(BUILD_DIR)/control-server-tests $(BUILD_DIR)/session-monitor-tests $(BUILD_DIR)/bpf-record-tests
+test-data-path: $(BUILD_DIR)/usb-read-queue-tests $(BUILD_DIR)/usb-write-queue-tests $(BUILD_DIR)/control-server-tests $(BUILD_DIR)/session-monitor-tests $(BUILD_DIR)/bpf-record-tests
+	$(BUILD_DIR)/usb-read-queue-tests
 	$(BUILD_DIR)/usb-write-queue-tests
 	$(BUILD_DIR)/control-server-tests
 	$(BUILD_DIR)/session-monitor-tests

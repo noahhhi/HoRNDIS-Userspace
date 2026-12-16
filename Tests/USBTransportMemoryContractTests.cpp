@@ -31,17 +31,26 @@ int main(int argc, char* argv[]) {
     const std::string source = readFile(argv[1]);
     assert(!source.empty());
 
-    assert(source.find("__strong NSMutableData* bulkInData") != std::string::npos);
+    assert(source.find("std::shared_ptr<BulkInSession> input") != std::string::npos);
+    assert(source.find("ioDataWithCapacity:capacity") != std::string::npos);
+    assert(source.find("__strong NSMutableData* buffers[depth]") != std::string::npos);
     assert(source.find("__strong NSMutableData* buffers[USBWriteQueue::depth]") != std::string::npos);
     assert(source.find("bulkOutPacket") == std::string::npos);
 
+    const auto submit = functionBody(source, "RNDISUSBTransport::submitRead",
+                                     "RNDISUSBTransport::readEthernetFrame");
+    assert(submit.find("enqueueIORequestWithData:input->buffers[slot]") != std::string::npos);
+    assert(submit.find("input->queue.complete") != std::string::npos);
+    assert(submit.find("impl_.get()") == std::string::npos);
     const std::string readBody = functionBody(source,
                                                "RNDISUSBTransport::readEthernetFrame",
                                                "RNDISUSBTransport::writeEthernetFrame");
     assert(readBody.find("@autoreleasepool") != std::string::npos);
-    assert(readBody.find("impl_->bulkInData") != std::string::npos);
+    assert(readBody.find("input.queue.wait") != std::string::npos);
+    assert(readBody.find("transferred > buffer.length") != std::string::npos);
+    assert(readBody.find("sendIORequestWithData:") == std::string::npos);
     assert(readBody.find("rndis::ethernetFrameViews") != std::string::npos);
-    assert(readBody.find("dataWithLength:maxTransferSize_") == std::string::npos);
+    assert(readBody.find("NSMutableData alloc") == std::string::npos);
 
     const std::string writeBody = functionBody(source,
                                                 "RNDISUSBTransport::writeEthernetFrame",
@@ -49,6 +58,8 @@ int main(int argc, char* argv[]) {
     assert(writeBody.find("@autoreleasepool") != std::string::npos);
     assert(writeBody.find("output->buffers[slot]") != std::string::npos);
     assert(writeBody.find("buffer.mutableBytes") != std::string::npos);
+    assert(writeBody.find("rndis::wrapTransfer") != std::string::npos);
+    assert(writeBody.find("reserve(layout.ethernetBytes, length") != std::string::npos);
     assert(writeBody.find("enqueueIORequestWithData:") != std::string::npos);
     assert(writeBody.find("output->queue.reserve") != std::string::npos);
     assert(writeBody.find("output->queue.complete") != std::string::npos);

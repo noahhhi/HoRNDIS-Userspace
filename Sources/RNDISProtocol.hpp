@@ -37,6 +37,23 @@ struct InitializeResult {
     uint32_t packetAlignmentFactor = 0;
 };
 
+using Frame = std::span<const uint8_t>;
+// Four full Ethernet frames keep an ordinary bulk write under 8 KiB.
+// The phone may advertise smaller packet or byte limits.
+constexpr size_t kMaxBatchFrames = 4;
+struct TransferLayout {
+    size_t count = 0;
+    size_t ethernetBytes = 0;
+    size_t wireBytes = 0;
+    size_t alignment = 1;
+};
+
+// Pack only complete frames already available from the same BPF read.
+TransferLayout planTransfer(std::span<const Frame> frames, const InitializeResult& limits,
+                            size_t endpointSize);
+bool wrapTransfer(std::span<const Frame> frames, const TransferLayout& layout,
+                  std::span<uint8_t> output);
+
 struct Completion {
     uint32_t type = 0;
     uint32_t requestId = 0;

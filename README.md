@@ -91,6 +91,7 @@ unprivileged data agent
 ```
 
 - `IOUSBHost` claims only the RNDIS control and data interfaces. ADB stays on its separate USB interface.
+- The data agent queues four USB reads and up to eight writes. If the phone supports multipacket transfers, a write can carry up to four frames from one BPF read. A single frame goes out immediately.
 - A paired `feth` device gives macOS a normal Ethernet interface while BPF exchanges raw frames with the daemon. HoRNDIS exclusively creates an unused pair, preferring `feth99`/`feth98` and scanning downward if another application already owns either name.
 - The network adapter first uses public `SystemConfiguration`. Current macOS does not expose dynamically cloned feth devices there, so it falls back to the system `ipconfig` DHCP client and recreates that temporary service on every connection.
 - The RNDIS implementation runs in user space rather than as a kernel extension, so no recovery-mode change or SIP change is required.
