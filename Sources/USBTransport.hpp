@@ -2,8 +2,8 @@
 #pragma once
 
 #include <cstdint>
-#include <deque>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -38,8 +38,14 @@ public:
 
     bool open(const USBDeviceInfo& device, std::string& error);
     bool initialize(std::vector<uint8_t>& deviceAddress, std::string& error);
-    bool readEthernetFrame(std::vector<uint8_t>& frame, bool& timedOut, std::string& error);
-    bool writeEthernetFrame(const std::vector<uint8_t>& frame, std::string& error);
+    // The input view is valid until the next read or close. Writes copy into
+    // an owned USB buffer before returning, even though completion is async.
+    bool readEthernetFrame(std::span<const uint8_t>& frame, bool& timedOut, std::string& error);
+    bool writeEthernetFrame(std::span<const uint8_t> frame, std::string& error);
+    uint64_t transmittedBytes() const;
+    bool hasWriteError(std::string& error) const;
+    // May interrupt active I/O. Join all workers before close or reopening.
+    void cancel();
     void close();
 
 private:
@@ -47,7 +53,8 @@ private:
     std::unique_ptr<Impl> impl_;
     uint32_t nextRequestId_ = 1;
     uint32_t maxTransferSize_ = 16384;
-    std::deque<std::vector<uint8_t>> pendingFrames_;
+    std::vector<std::span<const uint8_t>> inputFrames_;
+    size_t nextInputFrame_ = 0;
 
     bool exchangeControl(const std::vector<uint8_t>& request,
                          std::vector<uint8_t>& response,

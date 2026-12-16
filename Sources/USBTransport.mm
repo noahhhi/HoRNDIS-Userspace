@@ -2,6 +2,7 @@
 #import "USBTransport.hpp"
 
 #import "RNDISProtocol.hpp"
+#import "USBWriteQueue.hpp"
 
 #import <Foundation/Foundation.h>
 #import <IOKit/IOKitLib.h>
@@ -10,12 +11,8 @@
 #import <IOUSBHost/IOUSBHost.h>
 
 #include <algorithm>
-#include <array>
 #include <chrono>
-#include <condition_variable>
-#include <iomanip>
-#include <mutex>
-#include <sstream>
+#include <limits>
 #include <thread>
 
 namespace horndis {
@@ -161,24 +158,22 @@ bool isTimeout(NSError* error) {
     return error != nil && static_cast<IOReturn>(error.code) == kIOReturnTimeout;
 }
 
+// Completion blocks retain just this per-open state, never the transport or
+// pipes. A late callback therefore keeps its buffer alive without a cycle.
+struct BulkOutSession {
+    USBWriteQueue queue;
+    __strong NSMutableData* buffers[USBWriteQueue::depth] = {};
+};
+
 } // namespace
 
 struct RNDISUSBTransport::Impl {
-    static constexpr size_t kBulkOutQueueDepth = 8;
-
     __strong IOUSBHostInterface* control = nil;
     __strong IOUSBHostInterface* data = nil;
     __strong IOUSBHostPipe* bulkIn = nil;
     __strong IOUSBHostPipe* bulkOut = nil;
     __strong NSMutableData* bulkInData = nil;
-    __strong NSMutableData* bulkOutData[kBulkOutQueueDepth] = {};
-    bool bulkOutBusy[kBulkOutQueueDepth] = {};
-    std::vector<uint8_t> bulkOutPacket;
-    std::mutex bulkOutMutex;
-    std::condition_variable bulkOutCondition;
-    size_t bulkOutInFlight = 0;
-    size_t nextBulkOutSlot = 0;
-    std::string bulkOutError;
+    std::shared_ptr<BulkOutSession> output;
     USBDeviceInfo device;
 };
 
@@ -327,14 +322,19 @@ bool RNDISUSBTransport::open(const USBDeviceInfo& device, std::string& error) {
     }
 
     impl_->device = device;
+    impl_->output = std::make_shared<BulkOutSession>();
     return true;
 }
 
 bool RNDISUSBTransport::exchangeControl(const std::vector<uint8_t>& requestBytes,
                                         std::vector<uint8_t>& response,
                                         std::string& error) {
-    if (impl_->control == nil) {
+    if (impl_->control == nil || !impl_->output) {
         error = "RNDIS control interface is not open";
+        return false;
+    }
+    if (impl_->output->queue.stopping()) {
+        error = "RNDIS initialization cancelled";
         return false;
     }
     NSMutableData* requestData = [NSMutableData dataWithBytes:requestBytes.data()
@@ -361,6 +361,10 @@ bool RNDISUSBTransport::exchangeControl(const std::vector<uint8_t>& requestBytes
     }
 
     for (int attempt = 0; attempt < 20; ++attempt) {
+        if (impl_->output->queue.stopping()) {
+            error = "RNDIS initialization cancelled";
+            return false;
+        }
         NSMutableData* responseData = [NSMutableData dataWithLength:4096];
         IOUSBDeviceRequest get{};
         get.bmRequestType = 0xa1;
@@ -425,20 +429,26 @@ bool RNDISUSBTransport::initialize(std::vector<uint8_t>& deviceAddress, std::str
     return rndis::validateSetComplete(response, setId, error);
 }
 
-bool RNDISUSBTransport::readEthernetFrame(std::vector<uint8_t>& frame,
+bool RNDISUSBTransport::readEthernetFrame(std::span<const uint8_t>& frame,
                                          bool& timedOut,
                                          std::string& error) {
     @autoreleasepool {
         timedOut = false;
-        if (!pendingFrames_.empty()) {
-            frame = std::move(pendingFrames_.front());
-            pendingFrames_.pop_front();
-            return true;
-        }
+        frame = {};
         if (impl_->bulkIn == nil) {
             error = "RNDIS bulk input endpoint is not open";
             return false;
         }
+        if (impl_->output->queue.stopping()) {
+            error = "RNDIS bulk read cancelled";
+            return false;
+        }
+        if (nextInputFrame_ < inputFrames_.size()) {
+            frame = inputFrames_[nextInputFrame_++];
+            return true;
+        }
+        nextInputFrame_ = 0;
+        inputFrames_.clear();
 
         if (impl_->bulkInData == nil || impl_->bulkInData.length != maxTransferSize_) {
             impl_->bulkInData = [[NSMutableData alloc] initWithLength:maxTransferSize_];
@@ -460,132 +470,100 @@ bool RNDISUSBTransport::readEthernetFrame(std::vector<uint8_t>& frame,
             timedOut = true;
             return false;
         }
-        const auto* begin = static_cast<const uint8_t*>(impl_->bulkInData.bytes);
-        auto frames = rndis::unwrapEthernetFrames(std::span(begin, transferred), error);
-        if (frames.empty()) {
-            if (error.empty()) {
-                timedOut = true;
-            }
+        if (transferred > impl_->bulkInData.length) {
+            error = "RNDIS bulk read exceeds input buffer";
             return false;
         }
-        frame = std::move(frames.front());
-        for (size_t index = 1; index < frames.size(); ++index) {
-            pendingFrames_.push_back(std::move(frames[index]));
+        const auto* begin = static_cast<const uint8_t*>(impl_->bulkInData.bytes);
+        if (!rndis::ethernetFrameViews(std::span(begin, transferred), inputFrames_, error)) {
+            return false;
         }
+        if (inputFrames_.empty()) {
+            timedOut = true;
+            return false;
+        }
+        frame = inputFrames_[nextInputFrame_++];
         return true;
     }
 }
 
-bool RNDISUSBTransport::writeEthernetFrame(const std::vector<uint8_t>& frame, std::string& error) {
+bool RNDISUSBTransport::writeEthernetFrame(std::span<const uint8_t> frame, std::string& error) {
     @autoreleasepool {
         if (impl_->bulkOut == nil) {
             error = "RNDIS bulk output endpoint is not open";
             return false;
         }
-        if (!rndis::wrapEthernetFrame(frame, impl_->bulkOutPacket)) {
+        if (frame.size() > std::numeric_limits<uint32_t>::max() - rndis::kPacketHeaderSize) {
             error = "Ethernet frame is too large for an RNDIS packet";
             return false;
         }
 
-        size_t slot = 0;
-        {
-            std::unique_lock lock(impl_->bulkOutMutex);
-            impl_->bulkOutCondition.wait(lock, [&] {
-                return !impl_->bulkOutError.empty() ||
-                       impl_->bulkOutInFlight < Impl::kBulkOutQueueDepth;
-            });
-            if (!impl_->bulkOutError.empty()) {
-                error = impl_->bulkOutError;
-                return false;
-            }
-            for (size_t offset = 0; offset < Impl::kBulkOutQueueDepth; ++offset) {
-                const size_t candidate = (impl_->nextBulkOutSlot + offset) %
-                                         Impl::kBulkOutQueueDepth;
-                if (!impl_->bulkOutBusy[candidate]) {
-                    slot = candidate;
-                    break;
-                }
-            }
-            impl_->bulkOutBusy[slot] = true;
-            ++impl_->bulkOutInFlight;
-            impl_->nextBulkOutSlot = (slot + 1) % Impl::kBulkOutQueueDepth;
+        const auto output = impl_->output;
+        const size_t length = rndis::kPacketHeaderSize + frame.size();
+        const auto reservation = output->queue.reserve(frame.size(), length, error);
+        if (!reservation) return false;
+        const size_t slot = *reservation;
+        if (output->buffers[slot] == nil) {
+            output->buffers[slot] = [[NSMutableData alloc] initWithCapacity:2048];
         }
-
-        if (impl_->bulkOutData[slot] == nil) {
-            impl_->bulkOutData[slot] = [[NSMutableData alloc] initWithCapacity:2048];
+        NSMutableData* buffer = output->buffers[slot];
+        buffer.length = length;
+        if (buffer == nil || !rndis::wrapEthernetFrame(frame,
+                std::span(static_cast<uint8_t*>(buffer.mutableBytes), length))) {
+            error = "cannot prepare RNDIS bulk write";
+            output->queue.reject(slot, error);
+            return false;
         }
-        impl_->bulkOutData[slot].length = impl_->bulkOutPacket.size();
-        std::copy(impl_->bulkOutPacket.begin(),
-                  impl_->bulkOutPacket.end(),
-                  static_cast<uint8_t*>(impl_->bulkOutData[slot].mutableBytes));
-
-        const size_t expectedBytes = impl_->bulkOutPacket.size();
-        Impl* const state = impl_.get();
+        if (output->queue.stopping()) {
+            error = "RNDIS bulk write cancelled";
+            output->queue.reject(slot, error);
+            return false;
+        }
         NSError* nsError = nil;
-        if (![impl_->bulkOut enqueueIORequestWithData:impl_->bulkOutData[slot]
+        if (![impl_->bulkOut enqueueIORequestWithData:buffer
                                     completionTimeout:5.0
                                                 error:&nsError
                                     completionHandler:^(IOReturn status, NSUInteger transferred) {
-            @autoreleasepool {
-                std::lock_guard lock(state->bulkOutMutex);
-                if (status != kIOReturnSuccess && state->bulkOutError.empty()) {
-                    std::ostringstream description;
-                    description << "RNDIS bulk write failed asynchronously (status 0x"
-                                << std::hex << static_cast<uint32_t>(status) << ')';
-                    state->bulkOutError = description.str();
-                } else if (status == kIOReturnSuccess && transferred != expectedBytes &&
-                           state->bulkOutError.empty()) {
-                    state->bulkOutError = "RNDIS bulk write was only partially transferred";
-                }
-                state->bulkOutBusy[slot] = false;
-                --state->bulkOutInFlight;
-                state->bulkOutCondition.notify_all();
-            }
+            output->queue.complete(slot, static_cast<uint32_t>(status), transferred,
+                                   status == kIOReturnAborted);
         }]) {
-            {
-                std::lock_guard lock(impl_->bulkOutMutex);
-                impl_->bulkOutBusy[slot] = false;
-                --impl_->bulkOutInFlight;
-                impl_->bulkOutCondition.notify_all();
-            }
             error = "RNDIS bulk write failed: " + nsErrorDescription(nsError);
+            output->queue.reject(slot, error);
             return false;
+        }
+        // A concurrent cancel may have aborted the pipe just before enqueue.
+        if (output->queue.stopping()) {
+            [impl_->bulkOut abortWithOption:IOUSBHostAbortOptionAsynchronous error:nil];
         }
         return true;
     }
 }
 
+uint64_t RNDISUSBTransport::transmittedBytes() const {
+    return impl_->output ? impl_->output->queue.transmittedBytes() : 0;
+}
+
+bool RNDISUSBTransport::hasWriteError(std::string& error) const {
+    return impl_->output && impl_->output->queue.hasError(error);
+}
+
+void RNDISUSBTransport::cancel() {
+    if (!impl_->output || !impl_->output->queue.stop()) return;
+    [impl_->bulkIn abortWithOption:IOUSBHostAbortOptionAsynchronous error:nil];
+    [impl_->bulkOut abortWithOption:IOUSBHostAbortOptionAsynchronous error:nil];
+    [impl_->control abortDeviceRequestsWithOption:IOUSBHostAbortOptionAsynchronous error:nil];
+}
+
 void RNDISUSBTransport::close() {
-    pendingFrames_.clear();
-    if (!impl_) {
-        return;
-    }
-    {
-        std::unique_lock lock(impl_->bulkOutMutex);
-        const bool drained = impl_->bulkOutCondition.wait_for(lock, std::chrono::seconds(6), [&] {
-            return impl_->bulkOutInFlight == 0;
-        });
-        lock.unlock();
-        if (!drained && impl_->bulkOut != nil) {
-            [impl_->bulkOut abortWithError:nil];
-            lock.lock();
-            impl_->bulkOutCondition.wait(lock, [&] {
-                return impl_->bulkOutInFlight == 0;
-            });
-        }
+    inputFrames_.clear();
+    nextInputFrame_ = 0;
+    if (impl_->bulkOut != nil && impl_->output) {
+        cancel();
+        impl_->output->queue.drain(std::chrono::milliseconds(500));
     }
     impl_->bulkIn = nil;
     impl_->bulkOut = nil;
     impl_->bulkInData = nil;
-    for (size_t slot = 0; slot < Impl::kBulkOutQueueDepth; ++slot) {
-        impl_->bulkOutData[slot] = nil;
-        impl_->bulkOutBusy[slot] = false;
-    }
-    impl_->bulkOutInFlight = 0;
-    impl_->nextBulkOutSlot = 0;
-    impl_->bulkOutError.clear();
-    impl_->bulkOutPacket.clear();
-    impl_->bulkOutPacket.shrink_to_fit();
     if (impl_->data != nil) {
         [impl_->data destroy];
         impl_->data = nil;

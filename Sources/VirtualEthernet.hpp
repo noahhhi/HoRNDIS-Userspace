@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -27,8 +28,10 @@ public:
     bool refreshDHCP(std::string& error);
     bool suspendNetwork(std::string& error);
     bool flush(std::string& error);
-    bool readFrame(std::vector<uint8_t>& frame, bool& timedOut, std::string& error);
-    bool writeFrame(const std::vector<uint8_t>& frame, std::string& error);
+    void interruptRead();
+    // Borrowed until the next read, flush, or close.
+    bool readFrame(std::span<const uint8_t>& frame, bool& timedOut, std::string& error);
+    bool writeFrame(std::span<const uint8_t> frame, std::string& error);
     void close();
 
     const std::string& hostInterface() const { return hostInterface_; }
@@ -37,16 +40,16 @@ public:
 
 private:
     int bpf_ = -1;
+    int wake_[2] = {-1, -1};
     std::string hostInterface_;
     std::string memberInterface_;
-    bool memberAttached_ = false;
     std::string transportInterface_;
     std::vector<uint8_t> readBuffer_;
-    size_t readOffset_ = 0;
-    size_t bpfBufferSize_ = 0;
+    std::span<const uint8_t> pendingRecords_;
     bool ownsInterfaces_ = false;
 
     bool createPair(const EthernetInterfacePair& pair, std::string& error);
+    bool syncBridgeMember(bool attach, std::string& error);
 };
 
 } // namespace horndis

@@ -2,6 +2,7 @@
 #include "ServiceManager.hpp"
 #include "NetworkService.hpp"
 #include "RuntimeStatus.hpp"
+#include "SessionMonitor.hpp"
 
 #include <copyfile.h>
 #include <fcntl.h>
@@ -161,6 +162,10 @@ bool ensureHelperDirectory(std::string& error) {
         error = "the privileged helper directory path is not a directory";
         return false;
     }
+    if (metadata.st_uid != 0 || (metadata.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
+        error = "the privileged helper directory must be root-owned and not group/world writable";
+        return false;
+    }
     return true;
 }
 
@@ -201,7 +206,8 @@ bool installLaunchDaemon(std::string& error) {
     (void)runLaunchctl({"bootout", std::string("system/") + kLabel}, true, ignored, true);
 
     const std::string temporaryHelper = std::string(kHelper) + ".tmp." + std::to_string(getpid());
-    if (copyfile(source.c_str(), temporaryHelper.c_str(), nullptr, COPYFILE_DATA) != 0) {
+    if (copyfile(source.c_str(), temporaryHelper.c_str(), nullptr,
+                 COPYFILE_DATA | COPYFILE_EXCL | COPYFILE_NOFOLLOW) != 0) {
         error = "cannot copy the privileged helper: " + std::string(std::strerror(errno));
         return false;
     }
@@ -255,12 +261,12 @@ bool uninstallLaunchDaemon(std::string& error) {
     (void)runLaunchctl({"bootout", std::string("system/") + kLabel}, true, ignored, true);
     // bootout returns before the supervisor has necessarily detached its
     // runtime member. Allow bounded graceful cleanup, never force-delete it.
-    bool removed = false;
-    for (int attempt = 0; attempt < 40; ++attempt) {
-        if (removeNetworkService(error)) { removed = true; break; }
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    const auto deadline = std::chrono::steady_clock::now() + kAgentExitGrace +
+                          kAgentKillGrace + std::chrono::seconds(2);
+    while (!removeNetworkService(error)) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
-    if (!removed) return false;
     if (unlink(kPlist) != 0 && errno != ENOENT) {
         error = "cannot remove the launch daemon configuration: " +
                 std::string(std::strerror(errno));

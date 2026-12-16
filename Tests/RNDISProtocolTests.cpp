@@ -19,6 +19,10 @@ int main() {
     assert(packet.size() == 58);
     assert(load32(packet, 8) == 36);
     assert(load32(packet, 12) == ethernet.size());
+    std::vector<uint8_t> output(packet.size(), 0xff);
+    assert(!wrapEthernetFrame(ethernet, std::span(output).first(packet.size() - 1)));
+    assert(wrapEthernetFrame(ethernet, std::span(output)));
+    assert(output == packet);
 
     std::string error;
     const auto frames = unwrapEthernetFrames(packet, error);
@@ -44,6 +48,13 @@ int main() {
     assert(aggregateFrames.size() == 2);
     assert(aggregateFrames[0] == oddLengthEthernet);
     assert(aggregateFrames[1] == ethernet);
+    std::vector<std::span<const uint8_t>> views;
+    assert(ethernetFrameViews(aggregate, views, error));
+    assert(views.size() == 2);
+    assert(views[0].data() == aggregate.data() + kPacketHeaderSize);
+    assert(views[0].size() == oddLengthEthernet.size());
+    assert(views[1].data() == aggregate.data() + oddPacket.size() + kPacketHeaderSize);
+    assert(views[1].size() == ethernet.size());
 
     std::vector<uint8_t> queryResponse(30, 0);
     store32(queryResponse, 0, kQueryComplete);
@@ -100,6 +111,12 @@ int main() {
     assert(unwrapEthernetFrames(badOffset, error).empty());
     assert(!error.empty());
 
+    std::vector<uint8_t> headerOverlap = packet;
+    store32(headerOverlap, 8, 35);
+    error.clear();
+    assert(!ethernetFrameViews(headerOverlap, views, error));
+    assert(!error.empty() && views.empty());
+
     std::vector<uint8_t> badDataLength = packet;
     store32(badDataLength, 12, static_cast<uint32_t>(packet.size())); // spills past the message
     error.clear();
@@ -118,6 +135,12 @@ int main() {
     error.clear();
     assert(unwrapEthernetFrames(secondFrameCorrupt, error).empty()); // reject whole transfer
     assert(!error.empty());
+    error.clear();
+    assert(!ethernetFrameViews(secondFrameCorrupt, views, error));
+    assert(!error.empty() && views.empty());
+    error.clear();
+    assert(ethernetFrameViews(packet, views, error));
+    assert(views.size() == 1 && views[0].data() == packet.data() + kPacketHeaderSize);
 
     auto failedQuery = queryResponse;
     store32(failedQuery, 12, 0xc0000001); // generic RNDIS failure status

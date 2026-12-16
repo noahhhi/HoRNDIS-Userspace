@@ -32,25 +32,27 @@ int main(int argc, char* argv[]) {
     assert(!source.empty());
 
     assert(source.find("__strong NSMutableData* bulkInData") != std::string::npos);
-    assert(source.find("static constexpr size_t kBulkOutQueueDepth = 8") != std::string::npos);
-    assert(source.find("__strong NSMutableData* bulkOutData[kBulkOutQueueDepth]") != std::string::npos);
-    assert(source.find("std::vector<uint8_t> bulkOutPacket") != std::string::npos);
+    assert(source.find("__strong NSMutableData* buffers[USBWriteQueue::depth]") != std::string::npos);
+    assert(source.find("bulkOutPacket") == std::string::npos);
 
     const std::string readBody = functionBody(source,
                                                "RNDISUSBTransport::readEthernetFrame",
                                                "RNDISUSBTransport::writeEthernetFrame");
     assert(readBody.find("@autoreleasepool") != std::string::npos);
     assert(readBody.find("impl_->bulkInData") != std::string::npos);
+    assert(readBody.find("rndis::ethernetFrameViews") != std::string::npos);
     assert(readBody.find("dataWithLength:maxTransferSize_") == std::string::npos);
 
     const std::string writeBody = functionBody(source,
                                                 "RNDISUSBTransport::writeEthernetFrame",
                                                 "RNDISUSBTransport::close");
     assert(writeBody.find("@autoreleasepool") != std::string::npos);
-    assert(writeBody.find("impl_->bulkOutData") != std::string::npos);
-    assert(writeBody.find("impl_->bulkOutPacket") != std::string::npos);
+    assert(writeBody.find("output->buffers[slot]") != std::string::npos);
+    assert(writeBody.find("buffer.mutableBytes") != std::string::npos);
     assert(writeBody.find("enqueueIORequestWithData:") != std::string::npos);
-    assert(writeBody.find("bulkOutCondition.wait") != std::string::npos);
+    assert(writeBody.find("output->queue.reserve") != std::string::npos);
+    assert(writeBody.find("output->queue.complete") != std::string::npos);
+    assert(writeBody.find("impl_.get()") == std::string::npos);
     assert(writeBody.find("sendIORequestWithData:") == std::string::npos);
     assert(writeBody.find("dataWithBytes:") == std::string::npos);
 

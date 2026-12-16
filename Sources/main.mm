@@ -10,6 +10,7 @@
 #include "DeviceAliases.hpp"
 #include "Diagnostics.hpp"
 #include "SupervisorChannel.hpp"
+#include "SessionMonitor.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -43,16 +44,11 @@
 namespace {
 
 std::atomic_bool gRunning{true};
-volatile sig_atomic_t gAgentPid = -1;
 
 std::string executablePath(std::string& error);
 
 void handleSignal(int) {
     gRunning.store(false);
-    const pid_t agent = static_cast<pid_t>(gAgentPid);
-    if (agent > 0) {
-        (void)kill(agent, SIGTERM);
-    }
 }
 
 std::string hexadecimal(uint32_t value, int width) {
@@ -372,6 +368,10 @@ int runAgent(int bpfDescriptor,
              const std::string& hostInterface,
              const std::string& transportInterface,
              int supervisorDescriptor) {
+    if (geteuid() == 0) {
+        logLine("refusing to run the USB data agent as root");
+        return 1;
+    }
     std::signal(SIGINT, handleSignal);
     std::signal(SIGTERM, handleSignal);
     horndis::VirtualEthernet ethernet;
@@ -380,124 +380,88 @@ int runAgent(int bpfDescriptor,
         logLine(error);
         return 1;
     }
+
+    // Only the agent thread edits runtimeStatus. The control thread publishes
+    // its last committed snapshot and samples counters without touching USB I/O.
     horndis::RuntimeStatus runtimeStatus;
     horndis::RuntimeStatusPublisher statusPublisher;
-    runtimeStatus.state = "waiting";
-    runtimeStatus.hostInterface = hostInterface;
-    runtimeStatus.detail = "Waiting for Android USB tethering";
+    horndis::RuntimeStatus snapshot;
+    std::mutex snapshotLock;
+    std::atomic<uint64_t> receivedBytes{0};
+    horndis::RNDISUSBTransport usb;
+    auto commit = [&] {
+        std::lock_guard lock(snapshotLock);
+        snapshot = runtimeStatus;
+        publishStatus(statusPublisher, snapshot);
+    };
+    auto tick = [&](bool observed) {
+        std::lock_guard lock(snapshotLock);
+        if (snapshot.state.empty()) return;
+        if (snapshot.state == "connected") {
+            snapshot.receivedBytes = receivedBytes.load(std::memory_order_relaxed);
+            snapshot.transmittedBytes = usb.transmittedBytes();
+        }
+        publishStatus(statusPublisher, snapshot, observed);
+    };
     horndis::ControlServer controlServer;
     std::string controlError;
-    runtimeStatus.controlAvailable = controlServer.start(controlError);
-    if (!runtimeStatus.controlAvailable) {
-        logLine(controlError);
-    }
-    publishStatus(statusPublisher, runtimeStatus);
+    const bool available = controlServer.start(controlError, tick);
+    if (!available) logLine(controlError);
+    auto setState = [&](const char* state, const std::string& detail) {
+        runtimeStatus = {};
+        runtimeStatus.hostInterface = hostInterface;
+        runtimeStatus.controlAvailable = available;
+        runtimeStatus.state = state;
+        runtimeStatus.detail = detail;
+        commit();
+    };
+    const char* waiting = "Waiting for Android USB tethering";
+    setState("waiting", waiting);
     logLine("waiting for an Android RNDIS USB tethering interface");
-    bool userPaused = false;
-    auto observeUntil = std::chrono::steady_clock::time_point{};
     horndis::DeviceAliasRegistry deviceAliases;
 
     while (gRunning.load()) {
         @autoreleasepool {
-            for (const auto command : controlServer.pollCommands()) {
-                switch (command) {
-                    case horndis::ControlCommand::connect:
-                        userPaused = false;
-                        break;
-                    case horndis::ControlCommand::disconnect:
-                        userPaused = true;
-                        break;
-                    case horndis::ControlCommand::observe:
-                        observeUntil = std::chrono::steady_clock::now() +
-                            std::chrono::seconds(3);
-                        break;
-                }
-            }
-            if (userPaused) {
-                runtimeStatus.state = "paused";
-                runtimeStatus.device.clear();
-                runtimeStatus.deviceAlias.clear();
-                runtimeStatus.deviceAddress.clear();
-                runtimeStatus.detail = "Connection paused from the menu bar";
-                runtimeStatus.receivedBytes = 0;
-                runtimeStatus.transmittedBytes = 0;
-                runtimeStatus.connectedSince = 0;
-                publishStatus(statusPublisher, runtimeStatus);
-                while (gRunning.load() && userPaused) {
-                    for (const auto command : controlServer.pollCommands()) {
-                        if (command == horndis::ControlCommand::connect) {
-                            userPaused = false;
-                        }
-                        if (command == horndis::ControlCommand::disconnect) {
-                            userPaused = true;
-                        }
-                        if (command == horndis::ControlCommand::observe) {
-                            observeUntil = std::chrono::steady_clock::now() +
-                                std::chrono::seconds(3);
-                        }
-                    }
-                    if (!userPaused) {
-                        break;
-                    }
-                    publishStatus(statusPublisher, runtimeStatus);
-                    std::this_thread::sleep_for(std::chrono::milliseconds(200));
-                }
-                if (!gRunning.load()) {
-                    break;
-                }
-                runtimeStatus.state = "waiting";
-                runtimeStatus.detail = "Waiting for Android USB tethering";
-                publishStatus(statusPublisher, runtimeStatus);
-                if (!ethernet.flush(error)) {
-                    logLine(error);
-                    return 1;
-                }
+            if (controlServer.paused()) {
+                setState("paused", "Connection paused from the menu bar");
+                while (gRunning.load() && controlServer.paused())
+                    controlServer.waitForChange(std::chrono::seconds(1));
+                if (!gRunning.load()) break;
+                setState("waiting", waiting);
             }
 
             const auto devices = horndis::RNDISUSBTransport::scan();
             const auto* device = firstSupported(devices);
             if (device == nullptr) {
-                publishStatus(statusPublisher, runtimeStatus);
-                std::this_thread::sleep_for(std::chrono::seconds(2));
+                controlServer.waitForChange(std::chrono::seconds(2));
                 continue;
             }
             runtimeStatus.state = "connecting";
             runtimeStatus.device = device->product;
-            runtimeStatus.deviceAlias.clear();
-            runtimeStatus.deviceAddress.clear();
             runtimeStatus.detail = "Initializing the RNDIS interface";
-            runtimeStatus.receivedBytes = 0;
-            runtimeStatus.transmittedBytes = 0;
-            runtimeStatus.connectedSince = 0;
-            publishStatus(statusPublisher, runtimeStatus);
+            commit();
 
-            horndis::RNDISUSBTransport usb;
+            auto retry = [&] {
+                controlServer.setPauseHandler({});
+                usb.close();
+                if (!controlServer.paused() && gRunning.load()) {
+                    logLine(error);
+                    setState("error", error);
+                    controlServer.waitForChange(std::chrono::seconds(2));
+                }
+                setState("waiting", waiting);
+            };
             error.clear();
             if (!usb.open(*device, error)) {
-                logLine(error);
-                runtimeStatus.state = "error";
-                runtimeStatus.detail = error;
-                publishStatus(statusPublisher, runtimeStatus);
-                std::this_thread::sleep_for(std::chrono::seconds(2));
-                runtimeStatus.state = "waiting";
-                runtimeStatus.device.clear();
-                runtimeStatus.deviceAlias.clear();
-                runtimeStatus.detail = "Waiting for Android USB tethering";
-                publishStatus(statusPublisher, runtimeStatus);
+                retry();
                 continue;
             }
+            controlServer.setPauseHandler([&usb] {
+                @autoreleasepool { usb.cancel(); }
+            });
             std::vector<uint8_t> deviceAddress;
             if (!usb.initialize(deviceAddress, error)) {
-                logLine(error);
-                runtimeStatus.state = "error";
-                runtimeStatus.detail = error;
-                publishStatus(statusPublisher, runtimeStatus);
-                std::this_thread::sleep_for(std::chrono::seconds(2));
-                runtimeStatus.state = "waiting";
-                runtimeStatus.device.clear();
-                runtimeStatus.deviceAlias.clear();
-                runtimeStatus.detail = "Waiting for Android USB tethering";
-                publishStatus(statusPublisher, runtimeStatus);
+                retry();
                 continue;
             }
 
@@ -514,76 +478,51 @@ int runAgent(int bpfDescriptor,
             const size_t deviceNumber = deviceAliases.aliasFor(aliasKey);
             runtimeStatus.deviceAlias = "device " + std::to_string(deviceNumber);
 
+            // Drop records left by the last phone before DHCP starts a new session.
+            if (!ethernet.flush(error)) {
+                retry();
+                continue;
+            }
             error.clear();
             if (!horndis::requestDHCPRefresh(supervisorDescriptor, error)) {
-                logLine(error);
-                runtimeStatus.state = "error";
-                runtimeStatus.detail = error;
-                publishStatus(statusPublisher, runtimeStatus);
-                usb.close();
-                std::this_thread::sleep_for(std::chrono::seconds(2));
-                runtimeStatus.state = "waiting";
-                runtimeStatus.device.clear();
-                runtimeStatus.deviceAlias.clear();
-                runtimeStatus.detail = "Waiting for Android USB tethering";
-                publishStatus(statusPublisher, runtimeStatus);
+                retry();
                 continue;
             }
 
             logLine("connected device " + std::to_string(deviceNumber) + " to " + hostInterface);
-
             std::atomic_bool sessionRunning{true};
-            std::atomic<uint64_t> receivedBytes{0};
-            std::atomic<uint64_t> transmittedBytes{0};
-            std::mutex outboundErrorMutex;
+            receivedBytes.store(0, std::memory_order_relaxed);
             std::string outboundError;
             runtimeStatus.state = "connected";
             runtimeStatus.deviceAddress = formatAddress(deviceAddress);
             runtimeStatus.detail = "USB tethering is active";
             runtimeStatus.connectedSince = unixTimestamp();
-            publishStatus(statusPublisher, runtimeStatus);
-            auto lastStatusEvaluation = std::chrono::steady_clock::now();
-            // The IPv4 liveness probe waits out DHCP negotiation after the initial
-            // refresh and after each repair before it may request another one.
+            commit();
             constexpr auto kAddressGracePeriod = std::chrono::seconds(10);
-            auto lastAddressProbe = lastStatusEvaluation;
-            auto lastAddressSeen = lastStatusEvaluation;
-            auto lastDhcpRepair = lastStatusEvaluation;
+            auto lastAddressProbe = std::chrono::steady_clock::now();
+            auto lastAddressSeen = lastAddressProbe;
+            auto lastDhcpRepair = lastAddressProbe;
             std::thread outbound([&] {
                 while (gRunning.load() && sessionRunning.load()) {
-                    std::vector<uint8_t> frame;
+                    std::span<const uint8_t> frame;
                     bool timedOut = false;
-                    std::string threadError;
-                    if (!ethernet.readFrame(frame, timedOut, threadError)) {
-                        if (timedOut) {
-                            continue;
-                        }
-                        {
-                            std::lock_guard lock(outboundErrorMutex);
-                            outboundError = threadError;
-                        }
-                        sessionRunning.store(false);
+                    if (usb.hasWriteError(outboundError)) break;
+                    if (!ethernet.readFrame(frame, timedOut, outboundError)) {
+                        if (timedOut) continue;
                         break;
                     }
-                    if (!usb.writeEthernetFrame(frame, threadError)) {
-                        {
-                            std::lock_guard lock(outboundErrorMutex);
-                            outboundError = threadError;
-                        }
-                        sessionRunning.store(false);
-                        break;
-                    }
-                    transmittedBytes.fetch_add(frame.size(), std::memory_order_relaxed);
+                    if (!sessionRunning.load() || !usb.writeEthernetFrame(frame, outboundError)) break;
                 }
+                if (sessionRunning.exchange(false)) usb.cancel();
             });
 
             while (gRunning.load() && sessionRunning.load()) {
-                std::vector<uint8_t> frame;
+                std::span<const uint8_t> frame;
                 bool timedOut = false;
                 error.clear();
                 if (!usb.readEthernetFrame(frame, timedOut, error)) {
                     if (!timedOut) {
-                        logLine(error);
+                        if (!controlServer.paused() && sessionRunning.load()) logLine(error);
                         break;
                     }
                 } else {
@@ -595,36 +534,6 @@ int runAgent(int bpfDescriptor,
                 }
 
                 const auto now = std::chrono::steady_clock::now();
-                for (const auto command : controlServer.pollCommands()) {
-                    if (command == horndis::ControlCommand::connect) {
-                        userPaused = false;
-                    }
-                    if (command == horndis::ControlCommand::disconnect) {
-                        userPaused = true;
-                    }
-                    if (command == horndis::ControlCommand::observe) {
-                        const bool wasAlreadyObserved = now < observeUntil;
-                        observeUntil = now + std::chrono::seconds(3);
-                        if (!wasAlreadyObserved) {
-                            // Make the first visible-menu snapshot immediate;
-                            // later renewals retain the one-second cadence.
-                            lastStatusEvaluation =
-                                std::chrono::steady_clock::time_point{};
-                        }
-                    }
-                }
-                if (userPaused) {
-                    sessionRunning.store(false);
-                    break;
-                }
-                if (now - lastStatusEvaluation >= std::chrono::seconds(1)) {
-                    runtimeStatus.receivedBytes =
-                        receivedBytes.load(std::memory_order_relaxed);
-                    runtimeStatus.transmittedBytes =
-                        transmittedBytes.load(std::memory_order_relaxed);
-                    publishStatus(statusPublisher, runtimeStatus, now < observeUntil);
-                    lastStatusEvaluation = now;
-                }
                 if (now - lastAddressProbe >= std::chrono::seconds(5)) {
                     lastAddressProbe = now;
                     if (interfaceHasIPv4(hostInterface)) {
@@ -643,46 +552,37 @@ int runAgent(int bpfDescriptor,
             }
 
             sessionRunning.store(false);
+            controlServer.setPauseHandler({});
+            usb.cancel();
+            ethernet.interruptRead();
             outbound.join();
-            std::string suspendError;
-            if (!horndis::requestNetworkSuspend(supervisorDescriptor, suspendError)) {
-                logLine(suspendError);
-            }
+            const bool userPaused = controlServer.paused();
+            // Retire the sampled session before closing/reusing its transport.
             {
-                std::lock_guard lock(outboundErrorMutex);
-                if (!outboundError.empty()) {
-                    logLine(outboundError);
-                }
+                std::lock_guard lock(snapshotLock);
+                snapshot = {};
             }
             usb.close();
+            if (usb.hasWriteError(outboundError) || (!userPaused && !outboundError.empty()))
+                logLine(outboundError);
+            std::string suspendError;
+            if (!horndis::requestNetworkSuspend(supervisorDescriptor, suspendError) && gRunning.load())
+                logLine(suspendError);
             if (gRunning.load()) {
-                logLine(userPaused ? "connection paused from the menu bar"
-                                   : "device disconnected; waiting to reconnect");
-                runtimeStatus.state = userPaused ? "paused" : "waiting";
-                runtimeStatus.device.clear();
-                runtimeStatus.deviceAlias.clear();
-                runtimeStatus.deviceAddress.clear();
-                runtimeStatus.detail = userPaused
-                                           ? "Connection paused from the menu bar"
-                                           : "Device disconnected; waiting to reconnect";
-                runtimeStatus.receivedBytes = 0;
-                runtimeStatus.transmittedBytes = 0;
-                runtimeStatus.connectedSince = 0;
-                publishStatus(statusPublisher, runtimeStatus);
-                std::this_thread::sleep_for(std::chrono::seconds(2));
+                if (userPaused) {
+                    logLine("connection paused from the menu bar");
+                    setState("paused", "Connection paused from the menu bar");
+                } else {
+                    logLine("device disconnected; waiting to reconnect");
+                    setState("waiting", waiting);
+                    controlServer.waitForChange(std::chrono::seconds(2));
+                }
             }
         }
     }
+    controlServer.close();
     logLine("stopped");
-    runtimeStatus.state = "stopped";
-    runtimeStatus.device.clear();
-    runtimeStatus.deviceAlias.clear();
-    runtimeStatus.deviceAddress.clear();
-    runtimeStatus.detail = "HoRNDIS service is stopped";
-    runtimeStatus.receivedBytes = 0;
-    runtimeStatus.transmittedBytes = 0;
-    runtimeStatus.connectedSince = 0;
-    publishStatus(statusPublisher, runtimeStatus);
+    setState("stopped", "HoRNDIS service is stopped");
     return 0;
 }
 
@@ -723,21 +623,6 @@ std::string executablePath(std::string& error) {
         return {};
     }
     return resolved;
-}
-
-bool prepareRuntimeDirectory(const ConsoleUser& identity, std::string& error) {
-    constexpr const char* directory = "/var/run/horndis";
-    if (mkdir(directory, 0755) != 0 && errno != EEXIST) {
-        error = "cannot create runtime directory: " + std::string(std::strerror(errno));
-        return false;
-    }
-    (void)unlink("/var/run/horndis/control.sock");
-    if (chown(directory, identity.user, identity.group) != 0 || chmod(directory, 0700) != 0) {
-        error = "cannot assign the runtime directory to the console user: " +
-                std::string(std::strerror(errno));
-        return false;
-    }
-    return true;
 }
 
 pid_t spawnAgent(const std::string& executable,
@@ -817,8 +702,39 @@ pid_t spawnAgent(const std::string& executable,
     return child;
 }
 
-void superviseAgentDHCP(int descriptor, horndis::VirtualEthernet& ethernet) {
+// Return true only when the supervisor should immediately bind a new user.
+bool superviseAgentDHCP(int descriptor, horndis::VirtualEthernet& ethernet,
+                        pid_t agent, const ConsoleUser& expected) {
+    horndis::SessionMonitor monitor;
+    std::string monitorError;
+    if (!monitor.start(descriptor, agent, monitorError)) {
+        logLine(monitorError);
+        return false;
+    }
+    // Cover a user switch between selecting the identity and subscribing.
+    bool checkIdentity = true;
     while (gRunning.load()) {
+        if (checkIdentity) {
+            const auto current = currentConsoleUser();
+            if (!current || current->user != expected.user || current->group != expected.group)
+                return true;
+            checkIdentity = false;
+        }
+        switch (monitor.wait(monitorError)) {
+            case horndis::SessionEvent::stopping:
+                gRunning.store(false);
+                return false;
+            case horndis::SessionEvent::consoleChanged:
+                checkIdentity = true;
+                continue;
+            case horndis::SessionEvent::agentExited:
+                return false;
+            case horndis::SessionEvent::failed:
+                logLine(monitorError);
+                return false;
+            case horndis::SessionEvent::channel:
+                break;
+        }
         horndis::SupervisorRequest request{};
         bool closed = false;
         std::string error;
@@ -853,19 +769,16 @@ void superviseAgentDHCP(int descriptor, horndis::VirtualEthernet& ethernet) {
             break;
         }
     }
+    return false;
 }
 
-// Root-published snapshots stay mode 0600, so hand them to the console user;
-// otherwise the menu bar app cannot read supervisor states such as "starting",
-// "waiting", or an agent-restart error.
 void publishSupervisorStatus(horndis::RuntimeStatusPublisher& publisher,
                              const horndis::RuntimeStatus& status,
                              bool force = false) {
-    publishStatus(publisher, status, force);
     const auto identity = currentConsoleUser();
-    if (identity.has_value()) {
-        (void)chown("/var/run/horndis/status.json", identity->user, identity->group);
-    }
+    std::string error;
+    if (!publisher.publish(status, error, force, identity ? identity->user : 0))
+        logLine(error);
 }
 
 int runBridge() {
@@ -887,13 +800,19 @@ int runBridge() {
     std::signal(SIGTERM, handleSignal);
     horndis::RuntimeStatus supervisorStatus;
     horndis::RuntimeStatusPublisher statusPublisher;
+    std::string error;
+    const auto initialUser = currentConsoleUser();
+    if (!horndis::prepareRuntimeDirectory(initialUser ? initialUser->user : 0,
+                                          initialUser ? initialUser->group : 0, error)) {
+        logLine(error);
+        return 1;
+    }
     supervisorStatus.state = "starting";
     supervisorStatus.hostInterface = requestedHost;
     supervisorStatus.detail = "Preparing the privileged network capability";
     publishSupervisorStatus(statusPublisher, supervisorStatus);
 
     horndis::VirtualEthernet ethernet;
-    std::string error;
     if (!ethernet.open(requestedHost, requestedTransport, error)) {
         logLine(error);
         supervisorStatus.state = "error";
@@ -924,7 +843,7 @@ int runBridge() {
             std::this_thread::sleep_for(std::chrono::seconds(2));
             continue;
         }
-        if (!prepareRuntimeDirectory(identity.value(), error)) {
+        if (!horndis::prepareRuntimeDirectory(identity->user, identity->group, error)) {
             logLine(error);
             return 1;
         }
@@ -940,29 +859,28 @@ int runBridge() {
             logLine(error);
             return 1;
         }
-        gAgentPid = static_cast<sig_atomic_t>(agent);
         logLine("started unprivileged data agent for user (pid " +
                 std::to_string(agent) + ")");
 
-        superviseAgentDHCP(supervisorDescriptor, ethernet);
+        const bool switched = superviseAgentDHCP(supervisorDescriptor, ethernet, agent, *identity);
+        (void)close(supervisorDescriptor);
+        int childStatus = 0;
+        if (!horndis::terminateAgent(agent, childStatus, error)) {
+            logLine(error);
+            return 1;
+        }
         std::string suspendError;
         if (!ethernet.suspendNetwork(suspendError)) logLine(suspendError);
-        (void)close(supervisorDescriptor);
-
-        int childStatus = 0;
-        if (!gRunning.load()) {
-            (void)kill(agent, SIGTERM);
-        }
-        pid_t waitResult = -1;
-        do {
-            waitResult = waitpid(agent, &childStatus, 0);
-        } while (waitResult < 0 && errno == EINTR);
-        gAgentPid = -1;
-        if (waitResult < 0) {
-            logLine("cannot wait for the data agent: " + std::string(std::strerror(errno)));
-        }
-        if (!gRunning.load()) {
-            break;
+        if (!gRunning.load()) break;
+        // A simultaneous agent exit can arrive before the console notification.
+        const auto current = currentConsoleUser();
+        if (switched || !current || current->user != identity->user ||
+            current->group != identity->group) {
+            if (!horndis::prepareRuntimeDirectory(0, 0, error)) {
+                logLine(error);
+                return 1;
+            }
+            continue;
         }
         const int exitStatus = WIFEXITED(childStatus) ? WEXITSTATUS(childStatus) : -1;
         logLine("unprivileged data agent exited with status " + std::to_string(exitStatus) +

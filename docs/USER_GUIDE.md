@@ -42,7 +42,7 @@ The status item uses Apple SF Symbols and is deliberately compact by default:
 
 - connection state;
 - connected Android device name and current duration on one row;
-- transmitted and received bytes for the current USB session;
+- Ethernet bytes successfully sent and received during this USB session;
 - administrator authorization only when installation or repair is required;
 - a checked USB Tethering menu command;
 - a checked Launch at Login menu command;

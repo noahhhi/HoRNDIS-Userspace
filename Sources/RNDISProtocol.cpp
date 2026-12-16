@@ -67,7 +67,7 @@ uint32_t load32(std::span<const uint8_t> bytes, size_t offset) {
            (static_cast<uint32_t>(bytes[offset + 3]) << 24);
 }
 
-void store32(std::vector<uint8_t>& bytes, size_t offset, uint32_t value) {
+void store32(std::span<uint8_t> bytes, size_t offset, uint32_t value) {
     if (offset > bytes.size() || bytes.size() - offset < 4) {
         return;
     }
@@ -125,19 +125,27 @@ std::vector<uint8_t> makeKeepalive(uint32_t requestId) {
     return message;
 }
 
+bool wrapEthernetFrame(std::span<const uint8_t> frame, std::span<uint8_t> message) {
+    if (frame.size() > std::numeric_limits<uint32_t>::max() - kPacketHeaderSize ||
+        message.size() != kPacketHeaderSize + frame.size()) {
+        return false;
+    }
+    std::fill_n(message.begin(), kPacketHeaderSize, 0);
+    store32(message, 0, kPacketMessage);
+    store32(message, 4, static_cast<uint32_t>(message.size()));
+    store32(message, 8, kPacketHeaderSize - 8);
+    store32(message, 12, static_cast<uint32_t>(frame.size()));
+    std::copy(frame.begin(), frame.end(), message.begin() + kPacketHeaderSize);
+    return true;
+}
+
 bool wrapEthernetFrame(std::span<const uint8_t> frame, std::vector<uint8_t>& message) {
-    if (frame.size() > std::numeric_limits<uint32_t>::max() - 44) {
+    if (frame.size() > std::numeric_limits<uint32_t>::max() - kPacketHeaderSize) {
         message.clear();
         return false;
     }
-    message.resize(44 + frame.size());
-    std::fill(message.begin(), message.begin() + 44, 0);
-    store32(message, 0, kPacketMessage);
-    store32(message, 4, static_cast<uint32_t>(message.size()));
-    store32(message, 8, 36);
-    store32(message, 12, static_cast<uint32_t>(frame.size()));
-    std::copy(frame.begin(), frame.end(), message.begin() + 44);
-    return true;
+    message.resize(kPacketHeaderSize + frame.size());
+    return wrapEthernetFrame(frame, std::span<uint8_t>(message));
 }
 
 std::vector<uint8_t> wrapEthernetFrame(std::span<const uint8_t> frame) {
@@ -194,9 +202,10 @@ bool validateKeepaliveComplete(std::span<const uint8_t> message,
     return validateCompletion(message, kKeepaliveComplete, requestId, 16, error);
 }
 
-std::vector<std::vector<uint8_t>> unwrapEthernetFrames(std::span<const uint8_t> transfer,
-                                                       std::string& error) {
-    std::vector<std::vector<uint8_t>> frames;
+bool ethernetFrameViews(std::span<const uint8_t> transfer,
+                        std::vector<std::span<const uint8_t>>& frames,
+                        std::string& error) {
+    frames.clear();
     size_t cursor = 0;
     while (transfer.size() - cursor >= 8) {
         const auto remaining = transfer.subspan(cursor);
@@ -205,21 +214,33 @@ std::vector<std::vector<uint8_t>> unwrapEthernetFrames(std::span<const uint8_t> 
         if (type == 0 && messageLength == 0) {
             break;
         }
-        if (type != kPacketMessage || messageLength < 44 || messageLength > remaining.size()) {
+        if (type != kPacketMessage || messageLength < kPacketHeaderSize ||
+            messageLength > remaining.size()) {
             error = "invalid RNDIS packet message in USB transfer";
-            return {};
+            frames.clear();
+            return false;
         }
         const uint32_t dataOffset = load32(remaining, 8);
         const uint32_t dataLength = load32(remaining, 12);
         const uint64_t start = 8ULL + dataOffset;
-        if (start > messageLength || dataLength > messageLength - start) {
+        if (start < kPacketHeaderSize || start > messageLength || dataLength > messageLength - start) {
             error = "RNDIS Ethernet payload range is invalid";
-            return {};
+            frames.clear();
+            return false;
         }
-        frames.emplace_back(remaining.begin() + static_cast<ptrdiff_t>(start),
-                            remaining.begin() + static_cast<ptrdiff_t>(start + dataLength));
+        frames.push_back(remaining.subspan(static_cast<size_t>(start), dataLength));
         cursor += messageLength;
     }
+    return true;
+}
+
+std::vector<std::vector<uint8_t>> unwrapEthernetFrames(std::span<const uint8_t> transfer,
+                                                       std::string& error) {
+    std::vector<std::span<const uint8_t>> views;
+    if (!ethernetFrameViews(transfer, views, error)) return {};
+    std::vector<std::vector<uint8_t>> frames;
+    frames.reserve(views.size());
+    for (auto view : views) frames.emplace_back(view.begin(), view.end());
     return frames;
 }
 

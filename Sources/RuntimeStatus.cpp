@@ -7,6 +7,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <sstream>
+#include <sys/acl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -14,7 +15,8 @@ namespace horndis {
 namespace {
 
 constexpr const char* kStatusDirectory = "/var/run/horndis";
-constexpr const char* kStatusPath = "/var/run/horndis/status.json";
+constexpr const char* kStatusName = "status.json";
+constexpr int kDirectoryFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
 
 std::string escapeJSON(const std::string& value) {
     std::ostringstream stream;
@@ -145,51 +147,86 @@ RuntimeStatusPublisher::RuntimeStatusPublisher(
 
 bool RuntimeStatusPublisher::publish(const RuntimeStatus& status,
                                      std::string& error,
-                                     bool force) {
+                                     bool force,
+                                     std::optional<uid_t> reader) {
     const auto now = std::chrono::steady_clock::now();
     if (!policy_.shouldPublish(status, now, force)) {
         return true;
     }
-    if (!publishRuntimeStatus(status, error)) {
+    const int directory = open(kStatusDirectory, kDirectoryFlags);
+    if (directory < 0) {
+        error = "cannot open status directory: " + std::string(std::strerror(errno));
         return false;
     }
+    const bool published = publishRuntimeStatusAt(directory, status, error, reader);
+    close(directory);
+    if (!published) return false;
     policy_.didPublish(status, now);
     return true;
 }
 
-bool publishRuntimeStatus(const RuntimeStatus& status, std::string& error) {
-    if (mkdir(kStatusDirectory, 0755) != 0 && errno != EEXIST) {
-        error = "cannot create runtime status directory: " + std::string(std::strerror(errno));
+bool prepareRuntimeDirectory(uid_t user, gid_t group, std::string& error) {
+    // The parent is system-managed. Reclaim the directory before changing
+    // sessions so an old user's entries and inherited ACLs cannot cross over.
+    if (mkdir(kStatusDirectory, 0700) != 0 && errno != EEXIST) {
+        error = "cannot create runtime directory: " + std::string(std::strerror(errno));
         return false;
     }
+    const int directory = open(kStatusDirectory, kDirectoryFlags);
+    if (directory < 0) {
+        error = "cannot open runtime directory: " + std::string(std::strerror(errno));
+        return false;
+    }
+    auto clearEntry = [&](const char* name) {
+        return unlinkat(directory, name, 0) == 0 || errno == ENOENT;
+    };
+    acl_t empty = acl_init(0);
+    const bool prepared = empty && fchown(directory, 0, 0) == 0 &&
+        acl_set_fd_np(directory, empty, ACL_TYPE_EXTENDED) == 0 &&
+        fchmod(directory, 0700) == 0 &&
+        clearEntry("control.sock") && clearEntry(kStatusName) &&
+        fchown(directory, user, group) == 0;
+    if (!prepared) error = "cannot secure runtime directory: " + std::string(std::strerror(errno));
+    if (empty) acl_free(empty);
+    close(directory);
+    return prepared;
+}
 
-    const std::string temporaryPath =
-        std::string(kStatusPath) + ".tmp." + std::to_string(getpid());
-    (void)unlink(temporaryPath.c_str());
-    const int descriptor = open(temporaryPath.c_str(),
-                                O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
-                                0600);
+bool publishRuntimeStatusAt(int directory, const RuntimeStatus& status,
+                            std::string& error, std::optional<uid_t> reader) {
+    // A volatile snapshot needs atomic visibility, not persistence across
+    // reboot. Only change metadata through the descriptor we created.
+    const std::string temporary = ".status." + std::to_string(getpid()) +
+                                  "." + std::to_string(arc4random());
+    const int descriptor = openat(directory, temporary.c_str(),
+                                  O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (descriptor < 0) {
         error = "cannot create runtime status: " + std::string(std::strerror(errno));
         return false;
     }
-
-    const bool wrote = writeAll(descriptor, serialize(status), error);
-    const bool synced = wrote && fsync(descriptor) == 0;
-    const int closeResult = close(descriptor);
-    if (!wrote || !synced || closeResult != 0 || chmod(temporaryPath.c_str(), 0600) != 0 ||
-        rename(temporaryPath.c_str(), kStatusPath) != 0) {
+    const bool ready = writeAll(descriptor, serialize(status), error) &&
+        fchmod(descriptor, 0600) == 0 &&
+        (!reader || fchown(descriptor, *reader, static_cast<gid_t>(-1)) == 0);
+    const int saved = errno;
+    const int result = close(descriptor);
+    if (!ready || result != 0 ||
+        renameat(directory, temporary.c_str(), directory, kStatusName) != 0) {
         if (error.empty()) {
-            error = "cannot publish runtime status: " + std::string(std::strerror(errno));
+            error = "cannot publish runtime status: " +
+                    std::string(std::strerror(ready ? errno : saved));
         }
-        (void)unlink(temporaryPath.c_str());
+        (void)unlinkat(directory, temporary.c_str(), 0);
         return false;
     }
     return true;
 }
 
 void removeRuntimeStatus() {
-    (void)unlink(kStatusPath);
+    const int directory = open(kStatusDirectory, kDirectoryFlags);
+    if (directory >= 0) {
+        (void)unlinkat(directory, kStatusName, 0);
+        close(directory);
+    }
 }
 
 } // namespace horndis

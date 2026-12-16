@@ -28,6 +28,9 @@ int main(int argc, char* argv[]) {
     assert(source.find("errno != EEXIST") != std::string::npos);
     assert(source.find("lstat(kHelperDirectory, &metadata)") != std::string::npos);
     assert(source.find("S_ISDIR(metadata.st_mode)") != std::string::npos);
+    assert(source.find("metadata.st_uid != 0") != std::string::npos);
+    assert(source.find("S_IWGRP | S_IWOTH") != std::string::npos);
+    assert(source.find("COPYFILE_EXCL | COPYFILE_NOFOLLOW") != std::string::npos);
 
     const size_t ensureCall = source.find("if (!ensureHelperDirectory(error))");
     const size_t bootoutCall = source.find("runLaunchctl({\"bootout\"");

@@ -18,7 +18,7 @@ CODESIGN := codesign
 SOURCES := Sources/main.mm Sources/RNDISProtocol.cpp Sources/USBTransport.mm \
 	Sources/VirtualEthernet.cpp Sources/ServiceManager.cpp Sources/RuntimeStatus.cpp \
 	Sources/ControlServer.cpp Sources/Diagnostics.mm Sources/SupervisorChannel.cpp \
-	Sources/InterfaceSelection.cpp Sources/NetworkService.cpp
+	Sources/InterfaceSelection.cpp Sources/NetworkService.cpp Sources/SessionMonitor.cpp
 OBJECTS := $(SOURCES:%=$(BUILD_DIR)/%.o)
 TARGET := $(BUILD_DIR)/horndis
 STATUS_TARGET := $(BUILD_DIR)/horndis-status
@@ -135,7 +135,7 @@ $(DIAGNOSTICS_PRIVACY_CONTRACT_TEST): Tests/DiagnosticsPrivacyContractTests.cpp
 	@mkdir -p $(@D)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
-$(DIAGNOSTICS_REDACTION_TEST): Tests/DiagnosticsRedactionTests.mm Sources/Diagnostics.mm Sources/USBTransport.mm Sources/RNDISProtocol.cpp Sources/Diagnostics.hpp
+$(DIAGNOSTICS_REDACTION_TEST): Tests/DiagnosticsRedactionTests.mm Sources/Diagnostics.mm Sources/USBTransport.mm Sources/RNDISProtocol.cpp Sources/Diagnostics.hpp Sources/USBTransport.hpp Sources/USBWriteQueue.hpp Sources/RNDISProtocol.hpp
 	@mkdir -p $(@D)
 	$(CXX) $(CXXFLAGS) Tests/DiagnosticsRedactionTests.mm Sources/Diagnostics.mm Sources/USBTransport.mm Sources/RNDISProtocol.cpp $(LDFLAGS) -o $@
 
@@ -182,9 +182,38 @@ test: $(TEST_TARGET) $(RUNTIME_STATUS_TEST) $(SUPERVISOR_CHANNEL_TEST) $(DHCP_RE
 	$(CODESIGN) --verify --strict --verbose=2 "$(TARGET)"
 	$(CODESIGN) --verify --deep --strict --verbose=2 "$(STATUS_APP)"
 
-$(BUILD_DIR)/network-service-tests: Tests/NetworkServiceTests.cpp Sources/NetworkService.cpp Sources/VirtualEthernet.cpp Sources/InterfaceSelection.cpp
+$(BUILD_DIR)/network-service-tests: Tests/NetworkServiceTests.cpp Sources/NetworkService.cpp Sources/VirtualEthernet.cpp Sources/InterfaceSelection.cpp Sources/BPFRecord.hpp Sources/VirtualEthernet.hpp Sources/NetworkService.hpp
 	@mkdir -p $(@D)
-	$(CXX) $(CXXFLAGS) $^ $(LDFLAGS) -o $@
+	$(CXX) $(CXXFLAGS) $(filter %.cpp,$^) $(LDFLAGS) -o $@
+
+$(BUILD_DIR)/usb-device-tests: Tests/USBDeviceTests.mm Sources/USBTransport.mm Sources/RNDISProtocol.cpp Sources/USBTransport.hpp Sources/USBWriteQueue.hpp Sources/RNDISProtocol.hpp
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(filter %.mm %.cpp,$^) $(LDFLAGS) -o $@
+
+$(BUILD_DIR)/usb-write-queue-tests: Tests/USBWriteQueueTests.cpp Sources/USBWriteQueue.hpp
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $< -o $@
+
+$(BUILD_DIR)/session-monitor-tests: Tests/SessionMonitorTests.cpp Sources/SessionMonitor.cpp Sources/SessionMonitor.hpp
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $(filter %.cpp,$^) $(LDFLAGS) -o $@
+
+$(BUILD_DIR)/control-server-tests: Tests/ControlServerTests.cpp Sources/ControlServer.cpp Sources/ControlServer.hpp
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) -DHORNDIS_CONTROL_TESTING $(filter %.cpp,$^) $(LDFLAGS) -o $@
+
+$(BUILD_DIR)/bpf-record-tests: Tests/BPFRecordTests.cpp Sources/BPFRecord.hpp
+	@mkdir -p $(@D)
+	$(CXX) $(CXXFLAGS) $< -o $@
+
+.PHONY: test-data-path
+test: test-data-path
+
+test-data-path: $(BUILD_DIR)/usb-write-queue-tests $(BUILD_DIR)/control-server-tests $(BUILD_DIR)/session-monitor-tests $(BUILD_DIR)/bpf-record-tests
+	$(BUILD_DIR)/usb-write-queue-tests
+	$(BUILD_DIR)/control-server-tests
+	$(BUILD_DIR)/session-monitor-tests
+	$(BUILD_DIR)/bpf-record-tests
 
 test: test-network-service
 

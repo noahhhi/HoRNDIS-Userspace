@@ -29,6 +29,17 @@ static CFIndex configuredMemberCount(const std::string& bridge, const std::strin
 }
 
 int main(int argc, char* argv[]) {
+    using horndis::BridgeMembership;
+    using horndis::parseBridgeMembership;
+    assert(parseBridgeMembership("bridge1: flags=0\n\tstatus: inactive\n", "feth99") ==
+           BridgeMembership::empty);
+    assert(parseBridgeMembership("\tmember: feth99 flags=3<LEARNING,DISCOVER>\n", "feth99") ==
+           BridgeMembership::attached);
+    assert(parseBridgeMembership("member: feth999\n", "feth99") == BridgeMembership::conflict);
+    assert(parseBridgeMembership("member: feth99\nmember: en0", "feth99") == BridgeMembership::conflict);
+    assert(parseBridgeMembership("member: en0\n", "") == BridgeMembership::conflict);
+    assert(parseBridgeMembership("member: \t", "feth99") == BridgeMembership::unavailable);
+    assert(horndis::runtimeMembership("invalid", "feth99") == BridgeMembership::unavailable);
     assert(horndis::isBridgeName("bridge1"));
     assert(!horndis::isBridgeName("bridge"));
     assert(!horndis::isBridgeName("bridge1;true"));
@@ -56,11 +67,14 @@ int main(int argc, char* argv[]) {
     assert(configuredMemberCount(name) == 0);
     assert(ethernet.refreshDHCP(error));
     assert(configuredMemberCount(name) == 1);
+    assert(ethernet.refreshDHCP(error));
+    assert(configuredMemberCount(name) == 1);
     std::string occupiedName, occupiedError;
     assert(!horndis::ensureNetworkService(occupiedName, occupiedError));
     assert(occupiedError.find("existing members") != std::string::npos);
     assert(ethernet.suspendNetwork(error));
     assert(configuredMemberCount(name) == 0);
+    assert(ethernet.suspendNetwork(error));
     assert(ethernet.refreshDHCP(error));
     assert(ethernet.suspendNetwork(error));
     ethernet.close();

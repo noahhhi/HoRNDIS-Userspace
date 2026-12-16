@@ -6,6 +6,7 @@
 #include <unistd.h>
 #include <cctype>
 #include <cstdio>
+#include <cstdlib>
 #include <vector>
 #include <set>
 
@@ -39,19 +40,6 @@ bool owned(CFDictionaryRef options) {
 }
 // Refuse to attach to or delete a bridge with any existing member, including
 // members missing from the stored bridge configuration.
-bool emptyBridge(const std::string& name) {
-    if (!isBridgeName(name)) return false;
-    if (!if_nametoindex(name.c_str())) return true;
-    const std::string command = "/sbin/ifconfig " + name;
-    FILE* output = popen(command.c_str(), "r");
-    if (!output) return false;
-    bool empty = true;
-    char line[1024];
-    while (fgets(line, sizeof(line), output)) {
-        if (std::string(line).find("member:") != std::string::npos) empty = false;
-    }
-    return pclose(output) == 0 && empty;
-}
 bool safeMemberApply(SCPreferencesRef prefs) {
     auto runtime = if_nameindex();
     if (!runtime) return false;
@@ -117,7 +105,11 @@ bool configure(bool removing, std::string& name, std::string& error) {
         if (!error.empty()) break;
         if (bridge) {
             name = stringValue(SCNetworkInterfaceGetBSDName(bridge));
-            if (!emptyBridge(name)) { error = "owned bridge has existing members; leaving it unchanged"; break; }
+            if (!isBridgeName(name) || (if_nametoindex(name.c_str()) &&
+                runtimeMembership(name, "") != BridgeMembership::empty)) {
+                error = "owned bridge has existing members or cannot be inspected; leaving it unchanged";
+                break;
+            }
             auto id = static_cast<CFStringRef>(CFDictionaryGetValue(api.options(bridge), CFSTR("HoRNDISServiceID")));
             if (!id || stringValue(id).empty()) { error = "owned bridge has no service identity"; break; }
             service = SCNetworkServiceCopy(prefs, id);
@@ -189,6 +181,40 @@ bool isBridgeName(const std::string& name) {
     if (!name.starts_with("bridge") || name.size() <= 6 || name.size() >= IFNAMSIZ) return false;
     for (size_t i = 6; i < name.size(); ++i) if (!std::isdigit(static_cast<unsigned char>(name[i]))) return false;
     return true;
+}
+BridgeMembership parseBridgeMembership(std::string_view output, std::string_view member) {
+    auto result = BridgeMembership::empty;
+    while (!output.empty()) {
+        const auto end = output.find('\n');
+        auto line = output.substr(0, end);
+        output.remove_prefix(end == output.npos ? output.size() : end + 1);
+        const auto start = line.find_first_not_of(" \t");
+        if (start == line.npos) continue;
+        line.remove_prefix(start);
+        if (!line.starts_with("member:")) continue;
+        line.remove_prefix(7);
+        const auto first = line.find_first_not_of(" \t");
+        if (first == line.npos) return BridgeMembership::unavailable;
+        line.remove_prefix(first);
+        if (line.substr(0, line.find_first_of(" \t\r")) != member ||
+            result != BridgeMembership::empty) return BridgeMembership::conflict;
+        result = BridgeMembership::attached;
+    }
+    return result;
+}
+
+BridgeMembership runtimeMembership(const std::string& bridge, const std::string& member) {
+    if (!isBridgeName(bridge)) return BridgeMembership::unavailable;
+    const std::string command = "/sbin/ifconfig " + bridge;
+    FILE* output = popen(command.c_str(), "r");
+    if (!output) return BridgeMembership::unavailable;
+    std::string text;
+    char buffer[1024];
+    while (fgets(buffer, sizeof(buffer), output)) text += buffer;
+    const bool readable = !ferror(output);
+    if (pclose(output) != 0 || !readable || !text.starts_with(bridge + ":"))
+        return BridgeMembership::unavailable;
+    return parseBridgeMembership(text, member);
 }
 bool ensureNetworkService(std::string& bridgeName, std::string& error) { return configure(false, bridgeName, error); }
 bool setNetworkServiceMember(const std::string& bridgeName, const std::string& member,
