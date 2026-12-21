@@ -1,5 +1,5 @@
 #!/bin/zsh
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 set -euo pipefail
 
 if (( EUID != 0 )); then

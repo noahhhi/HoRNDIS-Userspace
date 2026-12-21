@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Explicit hardware test. Pause the installed service, leave Android USB
 // tethering enabled, then run usb-device-tests --device as the console user.
 // Only DHCPDISCOVER is sent. No lease is requested or applied to the Mac.

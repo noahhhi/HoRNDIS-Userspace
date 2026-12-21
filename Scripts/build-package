@@ -1,5 +1,5 @@
 #!/bin/zsh
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 set -euo pipefail
 
 if (( $# != 2 )); then
@@ -22,6 +22,7 @@ fi
 
 /usr/bin/codesign --verify --strict --verbose=2 "${network_tool}"
 /usr/bin/codesign --verify --deep --strict --verbose=2 "${status_app}"
+/usr/bin/cmp "${repository_root}/LICENSE" "${status_app}/Contents/Resources/LICENSE"
 
 staging_directory=$(/usr/bin/mktemp -d "${TMPDIR:-/tmp}/horndis-package.XXXXXX")
 trap '/bin/rm -rf -- "${staging_directory}"' EXIT

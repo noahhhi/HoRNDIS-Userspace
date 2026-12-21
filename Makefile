@@ -27,6 +27,7 @@ STATUS_APP_BINARY := $(STATUS_APP)/Contents/MacOS/horndis-status
 STATUS_APP_ICON := $(STATUS_APP)/Contents/Resources/HoRNDISStatus.icns
 STATUS_APP_NETWORK_TOOL := $(STATUS_APP)/Contents/Resources/horndis
 STATUS_APP_UNINSTALLER := $(STATUS_APP)/Contents/Resources/horndis-uninstall
+STATUS_APP_LICENSE := $(STATUS_APP)/Contents/Resources/LICENSE
 STATUS_LANGUAGES := en zh-Hans zh-Hant ja ko fr de es pt-BR it ru
 STATUS_APP_LOCALIZATIONS := $(foreach language,$(STATUS_LANGUAGES),\
 	$(STATUS_APP)/Contents/Resources/$(language).lproj/InfoPlist.strings \
@@ -89,6 +90,10 @@ $(STATUS_APP_UNINSTALLER): Packaging/horndis-uninstall
 	@mkdir -p "$(STATUS_APP)/Contents/Resources"
 	install -m 0755 "$<" "$@"
 
+$(STATUS_APP_LICENSE): LICENSE
+	@mkdir -p "$(STATUS_APP)/Contents/Resources"
+	install -m 0644 "$<" "$@"
+
 $(STATUS_APP)/Contents/Resources/%.lproj/InfoPlist.strings: StatusApp/%.lproj/InfoPlist.strings
 	@mkdir -p "$(@D)"
 	install -m 0644 "$<" "$@"
@@ -97,7 +102,7 @@ $(STATUS_APP)/Contents/Resources/%.lproj/Localizable.strings: StatusApp/%.lproj/
 	@mkdir -p "$(@D)"
 	install -m 0644 "$<" "$@"
 
-$(STATUS_APP_BINARY): $(STATUS_ARCH_TARGETS) $(STATUS_ICON) $(STATUS_APP_NETWORK_TOOL) $(STATUS_APP_UNINSTALLER) $(STATUS_APP_LOCALIZATIONS) StatusApp/Info.plist
+$(STATUS_APP_BINARY): $(STATUS_ARCH_TARGETS) $(STATUS_ICON) $(STATUS_APP_NETWORK_TOOL) $(STATUS_APP_UNINSTALLER) $(STATUS_APP_LICENSE) $(STATUS_APP_LOCALIZATIONS) StatusApp/Info.plist
 	@mkdir -p "$(STATUS_APP)/Contents/MacOS" "$(STATUS_APP)/Contents/Resources"
 	install -m 0644 StatusApp/Info.plist "$(STATUS_APP)/Contents/Info.plist"
 	install -m 0644 "$(STATUS_ICON)" "$(STATUS_APP_ICON)"

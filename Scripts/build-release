@@ -1,5 +1,5 @@
 #!/bin/zsh -f
-# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 set -euo pipefail
 
 fail() {
@@ -77,6 +77,7 @@ verify_layout() {
     cmp "$tool" "$bundle/Resources/horndis"
     cmp "$menu" "$bundle/MacOS/horndis-status"
     cmp Documentation/horndis.1 "$root/usr/local/share/man/man1/horndis.1"
+    cmp LICENSE "$bundle/Resources/LICENSE"
 }
 verify_layout "$stage"
 
@@ -99,6 +100,8 @@ cp "$tool" README.md README.zh-CN.md LICENSE "$work/horndis/"
 cp -R -X "$app" Documentation docs "$work/horndis/"
 ditto -c -k --norsrc --noextattr --noqtn --keepParent "$work/horndis" "$work/$zip"
 ditto -x -k "$work/$zip" "$work/unpacked"
+cmp LICENSE "$work/unpacked/horndis/LICENSE"
+cmp LICENSE "$work/unpacked/horndis/HoRNDISStatus.app/Contents/Resources/LICENSE"
 cmp "$tool" "$work/unpacked/horndis/horndis"
 cmp "$menu" "$work/unpacked/horndis/HoRNDISStatus.app/Contents/MacOS/horndis-status"
 cmp "$tool" "$work/unpacked/horndis/HoRNDISStatus.app/Contents/Resources/horndis"

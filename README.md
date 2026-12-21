@@ -171,4 +171,6 @@ Before opening a bug, reproduce it and create a fresh report with **HoRNDIS → 
 
 ## License
 
-GPL-3.0-or-later, matching the original HoRNDIS project. See `LICENSE`.
+This release is distributed under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE), a custom source-available license, not the MIT License. It excludes Anthropic and the other parties defined in Section 2, including for use, training, and evaluation.
+
+This change does not alter the licenses for older releases (including [v0.3.11](https://github.com/noahhhi/HoRNDIS-Userspace/blob/v0.3.11/LICENSE)) or for the separate [original HoRNDIS project](https://github.com/jwise/HoRNDIS).

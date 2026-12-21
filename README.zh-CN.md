@@ -169,4 +169,6 @@ RNDIS 目前支持与 CDC 数据接口配对的 Android gadget 布局 `e0/01/03`
 
 ## 许可证
 
-采用 GPL-3.0-or-later，与原版 HoRNDIS 一致。参见 `LICENSE`。
+此版本按 [MIT + NO CLAUDE License（MITNC-1.0）](LICENSE) 分发。它是自定义源码可见许可证，不是标准 MIT；不向 Anthropic 或第 2 条定义的其他排除方授予使用、训练或评估等权限。
+
+此次变更不改变旧版（包括 [v0.3.11](https://github.com/noahhhi/HoRNDIS-Userspace/blob/v0.3.11/LICENSE)）或独立的[原版 HoRNDIS 项目](https://github.com/jwise/HoRNDIS)的许可证。
